@@ -326,7 +326,7 @@ audio.addEventListener('ended', () => {
 })
 audio.addEventListener('error', () => {
   if (!isCurrentSource()) return
-  const t = useLibrary.getState().tracks[loadedId]
+  const t = useLibrary.getState().tracks[loadedId!]
   toast(`Can't play "${t?.title ?? 'this song'}"`)
   consecutiveErrors++
   if (consecutiveErrors < usePlayer.getState().queue.length) usePlayer.getState().next(true)
