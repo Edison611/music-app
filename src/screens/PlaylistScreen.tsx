@@ -7,7 +7,7 @@ import { Sheet, SheetItem } from '../components/Sheet'
 import { TrackList } from '../components/TrackList'
 import { cn } from '../lib/cn'
 import type { Track } from '../lib/db'
-import { formatTime, sortKey } from '../lib/parse'
+import { formatTime, plural, sortKey } from '../lib/parse'
 import { useLibrary } from '../store/library'
 import { useNav } from '../store/nav'
 import { usePlayer } from '../store/player'
@@ -60,7 +60,8 @@ export function PlaylistScreen({ id }: { id: string }) {
         <Collage tracks={tracks} className="h-44 w-44 shadow-xl shadow-black/50" rounded="rounded-xl" />
         <h2 className="mt-4 text-[22px] font-bold">{playlist.name}</h2>
         <p className="text-[13px] text-muted">
-          {tracks.length} songs{total ? ` · ${formatTime(total)}` : ''}
+          {plural(tracks.length, 'song')}
+          {total ? ` · ${formatTime(total)}` : ''}
         </p>
       </div>
       <PlayButtons

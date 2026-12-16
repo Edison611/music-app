@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { Collage } from '../components/Artwork'
 import { Header, PlayButtons } from '../components/Chrome'
 import { TrackList } from '../components/TrackList'
-import { formatTime, sortKey } from '../lib/parse'
+import { formatTime, plural, sortKey } from '../lib/parse'
 import { useLibrary } from '../store/library'
 import { usePlayer } from '../store/player'
 
@@ -34,7 +34,7 @@ export function GroupScreen({ kind, name }: { kind: 'artist' | 'folder'; name: s
         />
         <h2 className="mt-4 text-[22px] font-bold">{name}</h2>
         <p className="text-[13px] text-muted">
-          {tracks.length} songs · {formatTime(total)}
+          {plural(tracks.length, 'song')} · {formatTime(total)}
         </p>
       </div>
       <PlayButtons

@@ -1,5 +1,6 @@
 import { Plus } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { plural } from '../lib/parse'
 import { useLibrary } from '../store/library'
 import { toast } from '../store/toast'
 import { Collage } from './Artwork'
@@ -41,7 +42,7 @@ export function AddToPlaylistSheet({ trackIds, onClose }: { trackIds: string[] |
             <Collage tracks={p.trackIds.map((id) => tracks[id]).filter(Boolean)} className="h-12 w-12" />
             <div className="min-w-0">
               <div className="truncate text-[15px]">{p.name}</div>
-              <div className="text-[13px] text-muted">{p.trackIds.length} songs</div>
+              <div className="text-[13px] text-muted">{plural(p.trackIds.length, 'song')}</div>
             </div>
           </button>
         ))}

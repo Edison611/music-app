@@ -26,10 +26,19 @@ export interface Playlist {
   updatedAt: number
 }
 
+/**
+ * Binary payloads are stored as ArrayBuffers, not Blobs: WebKit (incl. some
+ * iOS versions) fails with "Error preparing Blob/File data to be stored".
+ */
+interface StoredBinary {
+  data: ArrayBuffer
+  type: string
+}
+
 interface Schema extends DBSchema {
   tracks: { key: string; value: Track }
-  audio: { key: string; value: Blob }
-  art: { key: string; value: Blob }
+  audio: { key: string; value: StoredBinary }
+  art: { key: string; value: StoredBinary }
   playlists: { key: string; value: Playlist }
   kv: { key: string; value: unknown }
 }
@@ -61,11 +70,16 @@ export async function kvDel(key: string) {
   await (await db()).delete('kv', key)
 }
 
+const toStored = async (b: Blob): Promise<StoredBinary> => ({ data: await b.arrayBuffer(), type: b.type })
+const toBlob = (s: StoredBinary | undefined) => (s ? new Blob([s.data], { type: s.type }) : undefined)
+
 export async function saveTrack(track: Track, audio: Blob, art: Blob | null) {
+  // Read the bytes before opening the transaction: awaiting non-IDB work inside it auto-commits it.
+  const [audioData, artData] = await Promise.all([toStored(audio), art ? toStored(art) : null])
   const tx = (await db()).transaction(['tracks', 'audio', 'art'], 'readwrite')
   await Promise.all([
-    tx.objectStore('audio').put(audio, track.id),
-    art ? tx.objectStore('art').put(art, track.id) : tx.objectStore('art').delete(track.id),
+    tx.objectStore('audio').put(audioData, track.id),
+    artData ? tx.objectStore('art').put(artData, track.id) : tx.objectStore('art').delete(track.id),
     tx.objectStore('tracks').put(track),
     tx.done,
   ])
@@ -91,9 +105,9 @@ export async function clearAll() {
 }
 
 export async function getAudio(id: string) {
-  return (await db()).get('audio', id)
+  return toBlob(await (await db()).get('audio', id))
 }
 
 export async function getArt(id: string) {
-  return (await db()).get('art', id)
+  return toBlob(await (await db()).get('art', id))
 }

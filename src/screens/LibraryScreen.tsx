@@ -5,7 +5,7 @@ import { Header, PlayButtons, StatusBanner } from '../components/Chrome'
 import { TrackList } from '../components/TrackList'
 import { cn } from '../lib/cn'
 import type { Track } from '../lib/db'
-import { sortKey } from '../lib/parse'
+import { plural, sortKey } from '../lib/parse'
 import { useLibrary } from '../store/library'
 import { useNav } from '../store/nav'
 import { usePlayer } from '../store/player'
@@ -123,7 +123,7 @@ export function LibraryScreen() {
             onPlay={() => playList(ids, 0, { shuffle: false })}
             onShuffle={() => playList(ids, undefined, { shuffle: true })}
           />
-          <div className="px-4 pb-1 text-[12px] text-white/45">{ids.length} songs</div>
+          <div className="px-4 pb-1 text-[12px] text-white/45">{plural(ids.length, 'song')}</div>
           <TrackList tracks={filtered} />
         </>
       ) : (

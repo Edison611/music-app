@@ -66,4 +66,6 @@ export function hueFor(s: string): number {
   return h % 360
 }
 
+export const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
 export const sortKey = (s: string) => s.toLocaleLowerCase().replace(/^the\s+/, '')

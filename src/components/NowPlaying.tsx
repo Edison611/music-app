@@ -45,10 +45,10 @@ export function NowPlaying() {
       {showQueue ? (
         <QueueView />
       ) : (
-        <div className="flex flex-1 items-center justify-center px-7 py-4">
+        <div className="flex min-h-0 flex-1 items-center justify-center px-7 py-3">
           <Artwork
             track={track}
-            className="aspect-square w-full max-w-[min(85vw,420px)] shadow-2xl shadow-black/60"
+            className="aspect-square w-full max-w-[min(85vw,420px,44dvh)] shadow-2xl shadow-black/60"
             rounded="rounded-2xl"
             iconSize={64}
           />
@@ -62,7 +62,7 @@ export function NowPlaying() {
         </div>
         <Scrubber fallbackDuration={track.duration} />
         <Controls />
-        <div className="flex justify-end pb-2">
+        <div className="-mt-1 flex justify-end">
           <button
             aria-label="Queue"
             onClick={() => setShowQueue((v) => !v)}
@@ -122,7 +122,7 @@ function Controls() {
   const { togglePlay, next, prev, toggleShuffle, cycleRepeat } = usePlayer.getState()
 
   return (
-    <div className="flex items-center justify-between py-4">
+    <div className="flex items-center justify-between py-3">
       <button
         aria-label="Shuffle"
         onClick={toggleShuffle}
