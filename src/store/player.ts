@@ -1,0 +1,382 @@
+import { create } from 'zustand'
+import { getArtUrl } from '../lib/art'
+import { getAudio } from '../lib/db'
+import { shuffled } from '../lib/parse'
+import { useLibrary } from './library'
+import { toast } from './toast'
+
+export type Repeat = 'off' | 'all' | 'one'
+
+interface PlayerState {
+  /** Play order (shuffled when shuffle is on). */
+  queue: string[]
+  /** Original order of whatever was started (album/playlist/library). */
+  context: string[]
+  index: number
+  shuffle: boolean
+  repeat: Repeat
+  isPlaying: boolean
+  position: number
+  duration: number
+  playList(ids: string[], start?: number, opts?: { shuffle?: boolean }): void
+  togglePlay(): void
+  next(auto?: boolean): void
+  prev(): void
+  seek(t: number): void
+  jumpTo(index: number): void
+  toggleShuffle(): void
+  cycleRepeat(): void
+  playNext(ids: string[]): void
+  addToQueue(ids: string[]): void
+  removeFromQueue(index: number): void
+}
+
+const STORAGE_KEY = 'tunes.player'
+
+type Persisted = Pick<PlayerState, 'queue' | 'context' | 'index' | 'shuffle' | 'repeat' | 'position'>
+
+function loadPersisted(): Partial<Persisted> {
+  try {
+    return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as Partial<Persisted>
+  } catch {
+    return {}
+  }
+}
+
+const restored = loadPersisted()
+
+// ---------- audio engine ----------
+
+const audio = new Audio()
+audio.preload = 'auto'
+audio.setAttribute('playsinline', '')
+
+let loadedId: string | null = null
+let currentUrl: string | null = null
+let prepared: { id: string; url: string } | null = null
+let loadToken = 0
+let consecutiveErrors = 0
+let unlocked = false
+
+/** iOS only lets an element play programmatically after a gesture-initiated play(). */
+function unlock() {
+  if (unlocked) return
+  unlocked = true
+  if (!audio.src) {
+    audio.src = silentWavUrl()
+    audio.play().catch(() => {})
+  }
+}
+
+function silentWavUrl(): string {
+  const n = 800
+  const buf = new ArrayBuffer(44 + n * 2)
+  const v = new DataView(buf)
+  const str = (o: number, s: string) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)))
+  str(0, 'RIFF')
+  v.setUint32(4, 36 + n * 2, true)
+  str(8, 'WAVEfmt ')
+  v.setUint32(16, 16, true)
+  v.setUint16(20, 1, true)
+  v.setUint16(22, 1, true)
+  v.setUint32(24, 8000, true)
+  v.setUint32(28, 16000, true)
+  v.setUint16(32, 2, true)
+  v.setUint16(34, 16, true)
+  str(36, 'data')
+  v.setUint32(40, n * 2, true)
+  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
+}
+
+async function urlFor(id: string): Promise<string | null> {
+  if (prepared?.id === id) {
+    const { url } = prepared
+    prepared = null
+    return url
+  }
+  const blob = await getAudio(id)
+  return blob ? URL.createObjectURL(blob) : null
+}
+
+/** Pre-create the next track's URL so 'ended' can switch synchronously (matters in background). */
+async function prepareNext() {
+  const { queue, index, repeat } = usePlayer.getState()
+  const nextId = queue[index + 1] ?? (repeat === 'all' ? queue[0] : undefined)
+  if (!nextId || prepared?.id === nextId || nextId === loadedId) return
+  const blob = await getAudio(nextId)
+  if (!blob) return
+  if (prepared) URL.revokeObjectURL(prepared.url)
+  prepared = { id: nextId, url: URL.createObjectURL(blob) }
+}
+
+async function load(id: string, autoplay: boolean, startAt = 0) {
+  const token = ++loadToken
+  const url = await urlFor(id)
+  if (token !== loadToken) {
+    if (url) URL.revokeObjectURL(url)
+    return
+  }
+  if (!url) {
+    // Song was removed from the library; move on.
+    consecutiveErrors++
+    if (autoplay && consecutiveErrors < usePlayer.getState().queue.length) usePlayer.getState().next(true)
+    return
+  }
+  if (currentUrl) URL.revokeObjectURL(currentUrl)
+  currentUrl = url
+  loadedId = id
+  audio.src = url
+  if (startAt > 0) {
+    audio.addEventListener('loadedmetadata', () => (audio.currentTime = startAt), { once: true })
+  }
+  usePlayer.setState({ position: startAt, duration: useLibrary.getState().tracks[id]?.duration ?? 0 })
+  if (autoplay) audio.play().catch((e) => console.warn('play() rejected', e))
+  void updateMediaSession(id)
+  void prepareNext()
+}
+
+function persist() {
+  const { queue, context, index, shuffle, repeat, position } = usePlayer.getState()
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ queue, context, index, shuffle, repeat, position }))
+  } catch {
+    /* storage full / private mode */
+  }
+}
+
+// ---------- store ----------
+
+export const usePlayer = create<PlayerState>()((set, get) => {
+  const playAt = (index: number) => {
+    set({ index })
+    void load(get().queue[index], true)
+  }
+
+  return {
+    queue: restored.queue ?? [],
+    context: restored.context ?? restored.queue ?? [],
+    index: restored.index ?? 0,
+    shuffle: restored.shuffle ?? false,
+    repeat: restored.repeat ?? 'off',
+    isPlaying: false,
+    position: restored.position ?? 0,
+    duration: 0,
+
+    playList(ids, start, opts = {}) {
+      if (!ids.length) return
+      unlock()
+      const shuffle = opts.shuffle ?? get().shuffle
+      let queue = ids
+      let index = start ?? 0
+      if (shuffle) {
+        const first = start ?? Math.floor(Math.random() * ids.length)
+        queue = [ids[first], ...shuffled(ids.filter((_, i) => i !== first))]
+        index = 0
+      }
+      set({ context: ids, queue, shuffle, index })
+      persist()
+      void load(queue[index], true)
+    },
+
+    togglePlay() {
+      const { queue, index, position } = get()
+      if (!queue.length) return
+      unlock()
+      if (loadedId !== queue[index]) {
+        void load(queue[index], true, position)
+        return
+      }
+      if (audio.paused) audio.play().catch(() => {})
+      else audio.pause()
+    },
+
+    next(auto = false) {
+      const { queue, index, repeat, shuffle, context } = get()
+      if (!queue.length) return
+      if (!auto) unlock()
+      if (index + 1 < queue.length) return playAt(index + 1)
+      if (repeat === 'all') {
+        if (shuffle) set({ queue: shuffled(context) })
+        return playAt(0)
+      }
+      // End of queue: rewind to the start, paused.
+      set({ index: 0 })
+      audio.pause()
+      void load(get().queue[0], false)
+    },
+
+    prev() {
+      const { index, queue, repeat } = get()
+      if (!queue.length) return
+      unlock()
+      if (audio.currentTime > 3 || (index === 0 && repeat !== 'all')) {
+        audio.currentTime = 0
+        return
+      }
+      playAt(index > 0 ? index - 1 : queue.length - 1)
+    },
+
+    seek(t) {
+      if (loadedId === get().queue[get().index]) audio.currentTime = t
+      set({ position: t })
+    },
+
+    jumpTo(index) {
+      unlock()
+      playAt(index)
+    },
+
+    toggleShuffle() {
+      const { shuffle, queue, index, context } = get()
+      const cur = queue[index]
+      if (!shuffle) {
+        const at = context.indexOf(cur)
+        const rest = at >= 0 ? context.filter((_, i) => i !== at) : context
+        set({ shuffle: true, queue: cur ? [cur, ...shuffled(rest)] : shuffled(context), index: 0 })
+      } else {
+        const at = context.indexOf(cur)
+        set(at >= 0 ? { shuffle: false, queue: context, index: at } : { shuffle: false })
+      }
+      persist()
+      void refreshPrepared()
+    },
+
+    cycleRepeat() {
+      const order: Repeat[] = ['off', 'all', 'one']
+      set({ repeat: order[(order.indexOf(get().repeat) + 1) % order.length] })
+      persist()
+      void refreshPrepared()
+    },
+
+    playNext(ids) {
+      const { queue, index } = get()
+      if (!queue.length) return get().playList(ids)
+      set({ queue: [...queue.slice(0, index + 1), ...ids, ...queue.slice(index + 1)] })
+      persist()
+      void refreshPrepared()
+      toast(ids.length > 1 ? `Playing ${ids.length} songs next` : 'Playing next')
+    },
+
+    addToQueue(ids) {
+      const { queue } = get()
+      if (!queue.length) return get().playList(ids)
+      set({ queue: [...queue, ...ids] })
+      persist()
+      void refreshPrepared()
+      toast(ids.length > 1 ? `Added ${ids.length} songs to queue` : 'Added to queue')
+    },
+
+    removeFromQueue(i) {
+      const { queue, index } = get()
+      if (i === index) return
+      set({ queue: queue.filter((_, j) => j !== i), index: i < index ? index - 1 : index })
+      persist()
+      void refreshPrepared()
+    },
+  }
+})
+
+async function refreshPrepared() {
+  if (prepared) {
+    URL.revokeObjectURL(prepared.url)
+    prepared = null
+  }
+  await prepareNext()
+}
+
+// ---------- events ----------
+
+let lastPersist = 0
+audio.addEventListener('timeupdate', () => {
+  if (!loadedId) return
+  usePlayer.setState({ position: audio.currentTime })
+  if (Date.now() - lastPersist > 5000) {
+    lastPersist = Date.now()
+    persist()
+  }
+})
+audio.addEventListener('loadedmetadata', () => {
+  if (loadedId && Number.isFinite(audio.duration)) usePlayer.setState({ duration: audio.duration })
+  updatePositionState()
+})
+audio.addEventListener('play', () => {
+  if (loadedId) usePlayer.setState({ isPlaying: true })
+  updatePositionState()
+})
+audio.addEventListener('playing', () => {
+  consecutiveErrors = 0
+})
+audio.addEventListener('pause', () => {
+  usePlayer.setState({ isPlaying: false })
+  persist()
+  updatePositionState()
+})
+audio.addEventListener('seeked', updatePositionState)
+// Ignore events from the silent unlock clip or a superseded source.
+const isCurrentSource = () => !!loadedId && audio.src === currentUrl
+
+audio.addEventListener('ended', () => {
+  if (!isCurrentSource()) return
+  if (usePlayer.getState().repeat === 'one') {
+    audio.currentTime = 0
+    audio.play().catch(() => {})
+    return
+  }
+  usePlayer.getState().next(true)
+})
+audio.addEventListener('error', () => {
+  if (!isCurrentSource()) return
+  const t = useLibrary.getState().tracks[loadedId]
+  toast(`Can't play "${t?.title ?? 'this song'}"`)
+  consecutiveErrors++
+  if (consecutiveErrors < usePlayer.getState().queue.length) usePlayer.getState().next(true)
+})
+
+// ---------- lock screen / Control Center ----------
+
+async function updateMediaSession(id: string) {
+  if (!('mediaSession' in navigator)) return
+  const t = useLibrary.getState().tracks[id]
+  if (!t) return
+  const art = t.hasArt ? await getArtUrl(id) : null
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: t.title,
+    artist: t.artist,
+    album: t.album ?? '',
+    artwork: art
+      ? [{ src: art, sizes: '512x512', type: 'image/jpeg' }]
+      : [{ src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png' }],
+  })
+}
+
+function updatePositionState() {
+  if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return
+  const d = audio.duration
+  if (!Number.isFinite(d) || d <= 0) return
+  try {
+    navigator.mediaSession.setPositionState({ duration: d, position: Math.min(audio.currentTime, d), playbackRate: 1 })
+  } catch {
+    /* ignore */
+  }
+}
+
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession
+  const set = (a: MediaSessionAction, h: MediaSessionActionHandler | null) => {
+    try {
+      ms.setActionHandler(a, h)
+    } catch {
+      /* unsupported action */
+    }
+  }
+  set('play', () => usePlayer.getState().togglePlay())
+  set('pause', () => audio.pause())
+  set('nexttrack', () => usePlayer.getState().next())
+  set('previoustrack', () => usePlayer.getState().prev())
+  set('seekto', (d) => d.seekTime != null && usePlayer.getState().seek(d.seekTime))
+  // Leaving these unset makes iOS show prev/next instead of ±10s buttons.
+  set('seekbackward', null)
+  set('seekforward', null)
+}
+
+export const currentTrackId = (s: PlayerState) => s.queue[s.index] as string | undefined
