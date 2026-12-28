@@ -360,7 +360,12 @@ function updatePositionState() {
   }
 }
 
-if ('mediaSession' in navigator) {
+/**
+ * iOS ignores handlers registered before the element becomes "Now Playing" and
+ * falls back to ±10s buttons, so this runs again on every 'playing' event.
+ */
+function registerMediaHandlers() {
+  if (!('mediaSession' in navigator)) return
   const ms = navigator.mediaSession
   const set = (a: MediaSessionAction, h: MediaSessionActionHandler | null) => {
     try {
@@ -374,9 +379,14 @@ if ('mediaSession' in navigator) {
   set('nexttrack', () => usePlayer.getState().next())
   set('previoustrack', () => usePlayer.getState().prev())
   set('seekto', (d) => d.seekTime != null && usePlayer.getState().seek(d.seekTime))
-  // Leaving these unset makes iOS show prev/next instead of ±10s buttons.
+  // Any seek handler makes iOS show ±10s instead of prev/next, so clear them explicitly.
   set('seekbackward', null)
   set('seekforward', null)
 }
+
+registerMediaHandlers()
+audio.addEventListener('playing', () => {
+  if (isCurrentSource()) registerMediaHandlers()
+})
 
 export const currentTrackId = (s: PlayerState) => s.queue[s.index] as string | undefined
