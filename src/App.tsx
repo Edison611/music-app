@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { TabBar, Toast } from './components/Chrome'
 import { MiniPlayer } from './components/MiniPlayer'
 import { NowPlaying } from './components/NowPlaying'
@@ -33,15 +33,27 @@ export default function App() {
   )
 }
 
+const viewKey = (v: View) =>
+  v.type === 'playlist' ? `p:${v.id}` : v.type === 'artist' ? `a:${v.name}` : v.type === 'folder' ? `f:${v.path}` : v.type
+
 function Shell() {
   const tab = useNav((s) => s.tab)
   const stack = useNav((s) => s.stack)
   const top = stack[stack.length - 1]
   const scrollRef = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
-    scrollRef.current?.scrollTo(0, 0)
-  }, [tab, stack.length])
+  // Remember the scroll position of every screen in the current path, so going
+  // back (or returning to a tab) lands where you were. New screens start at the top.
+  const key = [tab, ...stack.map(viewKey)].join('/')
+  const positions = useRef(new Map<string, number>())
+  const keyRef = useRef(key)
+  keyRef.current = key
+
+  useLayoutEffect(() => {
+    // Forget screens deeper than this one, so opening them again starts at the top.
+    for (const k of positions.current.keys()) if (k.startsWith(`${key}/`)) positions.current.delete(k)
+    scrollRef.current?.scrollTo(0, positions.current.get(key) ?? 0)
+  }, [key])
 
   if (top?.type === 'folderPicker') {
     return (
@@ -53,7 +65,11 @@ function Shell() {
 
   return (
     <div className="flex h-full flex-col">
-      <main ref={scrollRef} className="flex-1 overflow-y-auto overscroll-contain pb-4">
+      <main
+        ref={scrollRef}
+        onScroll={(e) => positions.current.set(keyRef.current, e.currentTarget.scrollTop)}
+        className="flex-1 overflow-y-auto overscroll-contain pb-4"
+      >
         {top ? <ViewFor view={top} /> : tab === 'library' ? <LibraryScreen /> : tab === 'playlists' ? <PlaylistsScreen /> : <SettingsScreen />}
       </main>
       <div className="relative z-20">

@@ -29,6 +29,8 @@ function writePref(key: string, v: string) {
   }
 }
 
+let lastQuery = ''
+
 export function sortTracks(tracks: Track[], sort: Sort, artistOf: (t: Track) => string = (t) => t.artist): Track[] {
   const a = tracks.slice()
   if (sort === 'recent') a.sort((x, y) => y.addedAt - x.addedAt || x.title.localeCompare(y.title))
@@ -47,7 +49,12 @@ export function LibraryScreen() {
   const push = useNav((s) => s.push)
   const [segment, setSegmentState] = useState<Segment>(() => readPref('tunes.segment', 'songs'))
   const [sort, setSortState] = useState<Sort>(() => readPref('tunes.sort', 'recent'))
-  const [query, setQuery] = useState('')
+  // Kept outside the component so the search survives opening an artist and coming back.
+  const [query, setQueryState] = useState(() => lastQuery)
+  const setQuery = (q: string) => {
+    lastQuery = q
+    setQueryState(q)
+  }
 
   const setSegment = (s: Segment) => {
     setSegmentState(s)
