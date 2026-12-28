@@ -1,11 +1,42 @@
-import { ChevronRight, Folder, HardDrive, LogOut, RefreshCw } from 'lucide-react'
+import { ChevronRight, ClipboardCopy, Folder, HardDrive, LogOut, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Header, StatusBanner } from '../components/Chrome'
 import { Sheet, SheetItem } from '../components/Sheet'
 import { startSignIn } from '../lib/auth'
-import { formatBytes } from '../lib/parse'
-import { useLibrary } from '../store/library'
+import type { Track } from '../lib/db'
+import { formatBytes, sortKey } from '../lib/parse'
+import { useLibrary, useMainArtists } from '../store/library'
 import { useNav } from '../store/nav'
+import { toast } from '../store/toast'
+
+/** Plain-text dump of every song grouped by main artist, for fixing names by hand. */
+async function copyArtistList(tracks: Record<string, Track>, mainArtist: Map<string, string>) {
+  const groups = new Map<string, Track[]>()
+  for (const t of Object.values(tracks)) {
+    const main = mainArtist.get(t.id) ?? t.artist
+    groups.set(main, [...(groups.get(main) ?? []), t])
+  }
+  const text = [...groups.entries()]
+    .sort(([a], [b]) => sortKey(a).localeCompare(sortKey(b)))
+    .map(([main, list]) =>
+      [
+        `## ${main} (${list.length})`,
+        ...list.map((t) => `- ${t.artist} | ${t.title} | ${t.folder ? `${t.folder}/` : ''}${t.fileName}`),
+      ].join('\n'),
+    )
+    .join('\n\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(`Copied ${groups.size} artists`)
+  } catch {
+    // Clipboard blocked (e.g. older iOS): fall back to the share sheet.
+    try {
+      await navigator.share({ text })
+    } catch {
+      toast("Couldn't copy the list")
+    }
+  }
+}
 
 export function SettingsScreen() {
   const account = useLibrary((s) => s.account)
@@ -15,6 +46,7 @@ export function SettingsScreen() {
   const syncNow = useLibrary((s) => s.syncNow)
   const signOut = useLibrary((s) => s.signOut)
   const push = useNav((s) => s.push)
+  const mainArtist = useMainArtists()
   const [signingOut, setSigningOut] = useState(false)
   const [persisted, setPersisted] = useState<boolean | null>(null)
   const [estimate, setEstimate] = useState<{ usage?: number; quota?: number } | null>(null)
@@ -65,6 +97,11 @@ export function SettingsScreen() {
           label={busy ? 'Syncing…' : 'Sync now'}
           value={sync.lastSyncedAt ? `Last: ${timeAgo(sync.lastSyncedAt)}` : undefined}
           onClick={account && folder && !busy ? () => void syncNow() : undefined}
+        />
+        <Row
+          icon={<ClipboardCopy size={20} />}
+          label="Copy artist list"
+          onClick={count ? () => void copyArtistList(tracks, mainArtist) : undefined}
         />
       </Section>
 
