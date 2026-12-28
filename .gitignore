@@ -2,5 +2,7 @@ node_modules
 dist
 .wrangler
 .dev.vars
+# scripts/tunes.ts: Google refresh token and pulled library data
+.tunes
 *.local
 .DS_Store

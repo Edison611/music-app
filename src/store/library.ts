@@ -62,7 +62,43 @@ interface LibraryState {
 }
 
 const PLAYLIST_FILE = 'playlists.json'
+/** Song list uploaded for scripts/tunes.ts (tags as read on this device). */
+const LIBRARY_FILE = 'library.json'
+/** Artist/title/album fixes written by scripts/tunes.ts; applied over the file tags. */
+const EDITS_FILE = 'edits.json'
 const AUTO_SYNC_AFTER_MS = 10 * 60_000
+
+export interface TrackEdit {
+  artist?: string
+  title?: string
+  album?: string
+}
+
+interface EditsFile {
+  version: 1
+  updatedAt: number
+  tracks: Record<string, TrackEdit>
+}
+
+let edits: Record<string, TrackEdit> = {}
+
+/** Track as shown in the UI: file tags with any edits.json fixes on top. IndexedDB keeps the raw tags. */
+function applyEdit(t: Track): Track {
+  const e = edits[t.id]
+  if (!e) return t
+  const out = { ...t }
+  if (e.artist?.trim()) out.artist = e.artist.trim()
+  if (e.title?.trim()) out.title = e.title.trim()
+  if (e.album?.trim()) out.album = e.album.trim()
+  return out
+}
+
+/** FNV-1a, to skip re-uploading an unchanged library.json. */
+function hash(s: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 0x01000193)
+  return (h >>> 0).toString(36) + s.length.toString(36)
+}
 
 let syncPromise: Promise<void> | null = null
 let pushTimer: ReturnType<typeof setTimeout> | undefined
@@ -130,6 +166,44 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     }
   }
 
+  // ---------- edits.json / library.json (shared with scripts/tunes.ts) ----------
+
+  const reapplyEdits = async () => {
+    const raw = await (await db()).getAll('tracks')
+    set({ tracks: Object.fromEntries(raw.map((t) => [t.id, applyEdit(t)])) })
+  }
+
+  const syncEdits = async () => {
+    const file = await findAppDataFile(EDITS_FILE)
+    const remote = file ? await readAppDataJson<EditsFile>(file.id) : null
+    const next = remote?.tracks ?? {}
+    if (JSON.stringify(next) === JSON.stringify(edits)) return
+    edits = next
+    await kvSet('edits', edits)
+    await reapplyEdits()
+  }
+
+  const uploadLibrary = async () => {
+    const raw = await (await db()).getAll('tracks')
+    const tracks = raw
+      .map(({ id, title, artist, album, duration, folder, fileName, addedAt }) => ({
+        id,
+        title,
+        artist,
+        album,
+        duration: duration ? Math.round(duration) : undefined,
+        folder,
+        fileName,
+        addedAt,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id))
+    const sig = hash(JSON.stringify(tracks))
+    if ((await kvGet<string>('libraryUploadSig')) === sig) return
+    const existing = await findAppDataFile(LIBRARY_FILE)
+    await writeAppDataJson(LIBRARY_FILE, { version: 1, updatedAt: Date.now(), tracks }, existing?.id)
+    await kvSet('libraryUploadSig', sig)
+  }
+
   // ---------- library sync ----------
 
   const runSync = async () => {
@@ -139,6 +213,10 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     navigator.storage?.persist?.().catch(() => {})
 
     patchSync({ phase: 'listing', done: 0, total: 0, failed: 0, error: undefined, current: undefined })
+    await syncEdits().catch((e) => {
+      if (e instanceof SignedOutError) throw e
+      console.warn('edits sync failed', e)
+    })
     const remote = await listAudioRecursive(folder.id)
     const local = get().tracks
     const remoteIds = new Set(remote.map((f) => f.id))
@@ -158,9 +236,11 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     for (const f of remote) {
       const t = local[f.id]
       if (t && (t.fileName !== f.name || t.folder !== f.folder) && t.md5 === f.md5Checksum) {
-        const updated = { ...t, fileName: f.name, folder: f.folder }
-        await (await db()).put('tracks', updated)
-        set((s) => ({ tracks: { ...s.tracks, [f.id]: updated } }))
+        // Update the raw record, not the edited one in state, so edits never get baked in.
+        const d = await db()
+        const updated = { ...((await d.get('tracks', f.id)) ?? t), fileName: f.name, folder: f.folder }
+        await d.put('tracks', updated)
+        set((s) => ({ tracks: { ...s.tracks, [f.id]: applyEdit(updated) } }))
       }
     }
 
@@ -195,7 +275,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
             hasArt: !!meta.art,
           }
           await saveTrack(track, blob, meta.art)
-          set((s) => ({ tracks: { ...s.tracks, [track.id]: track } }))
+          set((s) => ({ tracks: { ...s.tracks, [track.id]: applyEdit(track) } }))
         } catch (e) {
           if (e instanceof SignedOutError) throw e
           console.error('download failed', f.name, e)
@@ -208,6 +288,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     await Promise.all([worker(), worker()])
 
     await syncPlaylists().catch((e) => console.warn('playlist sync failed', e))
+    await uploadLibrary().catch((e) => console.warn('library upload failed', e))
 
     const lastSyncedAt = Date.now()
     await kvSet('lastSyncedAt', lastSyncedAt)
@@ -237,16 +318,18 @@ export const useLibrary = create<LibraryState>()((set, get) => {
 
     async init() {
       const d = await db()
-      const [tracks, playlists, account, folder, lastSyncedAt] = await Promise.all([
+      const [tracks, playlists, account, folder, lastSyncedAt, savedEdits] = await Promise.all([
         d.getAll('tracks'),
         d.getAll('playlists'),
         kvGet<DriveUser>('account'),
         kvGet<Folder>('folder'),
         kvGet<number>('lastSyncedAt'),
+        kvGet<Record<string, TrackEdit>>('edits'),
       ])
+      edits = savedEdits ?? {}
       set({
         ready: true,
-        tracks: Object.fromEntries(tracks.map((t) => [t.id, t])),
+        tracks: Object.fromEntries(tracks.map((t) => [t.id, applyEdit(t)])),
         playlists: Object.fromEntries(playlists.map((p) => [p.id, p])),
         account: account ?? null,
         folder: folder ?? null,
@@ -266,6 +349,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
           // Different Google account → drop the previous account's library.
           if (prev && prev.emailAddress !== user.emailAddress) {
             await clearAll()
+            edits = {}
             set({ tracks: {}, playlists: {}, folder: null })
           }
           await kvSet('account', user)
@@ -301,6 +385,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
         set({ account: null, needsReauth: false })
       } else {
         await clearAll()
+        edits = {}
         set({ account: null, folder: null, tracks: {}, playlists: {}, needsReauth: false })
       }
     },
