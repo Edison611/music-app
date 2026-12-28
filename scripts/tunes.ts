@@ -53,7 +53,11 @@ interface TrackEdit {
   artist?: string
   title?: string
   album?: string
+  updatedAt?: number
 }
+const EDIT_FIELDS = ['artist', 'title', 'album'] as const
+const editFields = (e: TrackEdit | undefined) =>
+  Object.fromEntries(EDIT_FIELDS.filter((k) => e?.[k]?.trim()).map((k) => [k, e![k]!.trim()]))
 interface LibraryFile {
   version: 1
   updatedAt: number
@@ -233,7 +237,7 @@ function localLibrary(): Song[] {
   const lib = readJson<LibraryFile>(join(DIR, FILES.library))
   if (!lib) fail('No .tunes/library.json. Run: npm run tunes -- pull')
   const edits = readJson<EditsFile>(join(DIR, FILES.edits))?.tracks ?? {}
-  return lib.tracks.map((t) => ({ ...t, ...Object.fromEntries(Object.entries(edits[t.id] ?? {}).filter(([, v]) => v)) }))
+  return lib.tracks.map((t) => ({ ...t, ...editFields(edits[t.id]) }))
 }
 
 function songs(filter?: string) {
@@ -279,10 +283,19 @@ async function push(kind: string | undefined, force: boolean) {
     const unknown = Object.keys(file.tracks).filter((id) => !ids.has(id))
     if (unknown.length) fail(`edits.json has unknown song ids: ${unknown.join(', ')}`)
     await checkNotStale(kind, force)
-    const out: EditsFile = { version: 1, updatedAt: now, tracks: file.tracks }
+    // Stamp entries that differ from Drive so the phone's per-song merge sees them as newest.
+    const remote = (await readRemote<EditsFile>('edits')).data?.tracks ?? {}
+    const tracks: Record<string, TrackEdit> = {}
+    for (const [id, e] of Object.entries(file.tracks)) {
+      const same = JSON.stringify(editFields(e)) === JSON.stringify(editFields(remote[id]))
+      tracks[id] = { ...editFields(e), updatedAt: same ? (remote[id]?.updatedAt ?? now) : now }
+    }
+    // A song removed from the file becomes an empty, newer entry, which clears it everywhere.
+    for (const id of Object.keys(remote)) if (!tracks[id]) tracks[id] = { updatedAt: now }
+    const out: EditsFile = { version: 1, updatedAt: now, tracks }
     await writeRemote(kind, out)
     writeJson(path, out)
-    console.log(`Uploaded fixes for ${Object.keys(file.tracks).length} songs.`)
+    console.log(`Uploaded fixes for ${Object.values(tracks).filter((e) => Object.keys(editFields(e)).length).length} songs.`)
   }
   const state = readJson<Record<string, string | null>>(STATE_FILE) ?? {}
   state[kind] = (await findFile(FILES[kind]))?.modifiedTime ?? null

@@ -59,12 +59,18 @@ interface LibraryState {
   addToPlaylist(id: string, trackIds: string[]): void
   removeFromPlaylist(id: string, index: number): void
   moveInPlaylist(id: string, from: number, to: number): void
+  /** Override artist/title for one song; values equal to the file tags clear that field. */
+  editTrack(id: string, fields: { artist: string; title: string }): Promise<void>
+  /** Drop any override and go back to the file tags. */
+  resetTrack(id: string): Promise<void>
+  /** Song ids that currently have an artist/title override. */
+  editedIds: Set<string>
 }
 
 const PLAYLIST_FILE = 'playlists.json'
 /** Song list uploaded for scripts/tunes.ts (tags as read on this device). */
 const LIBRARY_FILE = 'library.json'
-/** Artist/title/album fixes written by scripts/tunes.ts; applied over the file tags. */
+/** Artist/title/album fixes, written by the app and by scripts/tunes.ts; applied over the file tags. */
 const EDITS_FILE = 'edits.json'
 const AUTO_SYNC_AFTER_MS = 10 * 60_000
 
@@ -72,6 +78,18 @@ export interface TrackEdit {
   artist?: string
   title?: string
   album?: string
+  /** When this song's edit last changed; the newer side wins when merging devices. */
+  updatedAt?: number
+}
+
+const hasFields = (e: TrackEdit | undefined) => !!(e?.artist?.trim() || e?.title?.trim() || e?.album?.trim())
+const editedIdsOf = (all: Record<string, TrackEdit>) => new Set(Object.keys(all).filter((id) => hasFields(all[id])))
+
+/** Per-song merge: the entry with the later updatedAt wins (ties go to `b`). */
+function mergeEdits(a: Record<string, TrackEdit>, b: Record<string, TrackEdit>): Record<string, TrackEdit> {
+  const out = { ...b }
+  for (const [id, e] of Object.entries(a)) if ((e.updatedAt ?? 0) > (out[id]?.updatedAt ?? 0)) out[id] = e
+  return out
 }
 
 interface EditsFile {
@@ -173,14 +191,44 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     set({ tracks: Object.fromEntries(raw.map((t) => [t.id, applyEdit(t)])) })
   }
 
-  const syncEdits = async () => {
-    const file = await findAppDataFile(EDITS_FILE)
-    const remote = file ? await readAppDataJson<EditsFile>(file.id) : null
-    const next = remote?.tracks ?? {}
-    if (JSON.stringify(next) === JSON.stringify(edits)) return
+  const setEdits = async (next: Record<string, TrackEdit>) => {
     edits = next
     await kvSet('edits', edits)
+    set({ editedIds: editedIdsOf(edits) })
+  }
+
+  /** Bumped on every local edit, so a sync that overlaps an edit doesn't mark it as sent. */
+  let editsRev = 0
+
+  /** Pull edits.json; if this device has unsent edits, merge them in and upload the result. */
+  const syncEdits = async () => {
+    const rev = editsRev
+    const file = await findAppDataFile(EDITS_FILE)
+    const remote = (file ? await readAppDataJson<EditsFile>(file.id) : null)?.tracks ?? {}
+    const dirty = await kvGet<boolean>('editsDirty')
+    // Nothing unsent here: Drive is the truth (this also picks up removals made by the CLI).
+    let next = dirty ? mergeEdits(edits, remote) : remote
+    if (dirty) {
+      await writeAppDataJson(EDITS_FILE, { version: 1, updatedAt: Date.now(), tracks: next }, file?.id)
+      if (editsRev === rev) await kvSet('editsDirty', false)
+    }
+    if (editsRev !== rev) next = mergeEdits(edits, next) // keep edits made while this ran
+    if (JSON.stringify(next) === JSON.stringify(edits)) return
+    await setEdits(next)
     await reapplyEdits()
+  }
+
+  let editsTimer: ReturnType<typeof setTimeout> | undefined
+  const saveEdit = async (id: string, entry: TrackEdit) => {
+    editsRev++
+    await setEdits({ ...edits, [id]: { ...entry, updatedAt: Date.now() } })
+    await kvSet('editsDirty', true)
+    const raw = await (await db()).get('tracks', id)
+    if (raw) set((s) => ({ tracks: { ...s.tracks, [id]: applyEdit(raw) } }))
+    clearTimeout(editsTimer)
+    editsTimer = setTimeout(() => {
+      if (get().account && navigator.onLine) void syncEdits().catch((e) => console.warn('edits upload failed', e))
+    }, 2000)
   }
 
   const uploadLibrary = async () => {
@@ -329,6 +377,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
       edits = savedEdits ?? {}
       set({
         ready: true,
+        editedIds: editedIdsOf(edits),
         tracks: Object.fromEntries(tracks.map((t) => [t.id, applyEdit(t)])),
         playlists: Object.fromEntries(playlists.map((p) => [p.id, p])),
         account: account ?? null,
@@ -350,7 +399,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
           if (prev && prev.emailAddress !== user.emailAddress) {
             await clearAll()
             edits = {}
-            set({ tracks: {}, playlists: {}, folder: null })
+            set({ tracks: {}, playlists: {}, folder: null, editedIds: new Set() })
           }
           await kvSet('account', user)
           set({ account: user, needsReauth: false })
@@ -386,7 +435,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
       } else {
         await clearAll()
         edits = {}
-        set({ account: null, folder: null, tracks: {}, playlists: {}, needsReauth: false })
+        set({ account: null, folder: null, tracks: {}, playlists: {}, needsReauth: false, editedIds: new Set() })
       }
     },
 
@@ -409,6 +458,24 @@ export const useLibrary = create<LibraryState>()((set, get) => {
         ids.splice(to, 0, x)
         return { ...p, trackIds: ids }
       }),
+
+    editedIds: new Set(),
+
+    async editTrack(id, fields) {
+      const raw = await (await db()).get('tracks', id)
+      if (!raw) return
+      const artist = fields.artist.trim()
+      const title = fields.title.trim()
+      const prev = edits[id] ?? {}
+      // Store only what differs from the file tags, so later tag fixes in Drive still show through.
+      await saveEdit(id, {
+        ...(artist && artist !== raw.artist ? { artist } : {}),
+        ...(title && title !== raw.title ? { title } : {}),
+        ...(prev.album ? { album: prev.album } : {}),
+      })
+    },
+
+    resetTrack: (id) => saveEdit(id, {}),
   }
 })
 

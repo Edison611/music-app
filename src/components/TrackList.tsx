@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, Ellipsis, ListEnd, ListPlus, ListStart, MicVocal, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, Ellipsis, ListEnd, ListPlus, ListStart, MicVocal, Pencil, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { cn } from '../lib/cn'
 import type { Track } from '../lib/db'
@@ -8,6 +8,7 @@ import { useNav } from '../store/nav'
 import { currentTrackId, usePlayer } from '../store/player'
 import { Artwork } from './Artwork'
 import { AddToPlaylistSheet } from './AddToPlaylistSheet'
+import { EditTrackSheet } from './EditTrackSheet'
 import { Sheet, SheetItem } from './Sheet'
 
 export interface TrackListPlaylistCtx {
@@ -111,6 +112,7 @@ export function TrackMenu({
   const setNowPlaying = useNav((s) => s.setNowPlaying)
   const mainArtist = useMainArtists()
   const [adding, setAdding] = useState<Track | null>(null)
+  const [editing, setEditing] = useState<Track | null>(null)
 
   const t = target?.track
   const act = (fn: () => void) => () => {
@@ -138,6 +140,14 @@ export function TrackMenu({
                 label="Add to playlist"
                 onClick={() => {
                   setAdding(t)
+                  onClose()
+                }}
+              />
+              <SheetItem
+                icon={<Pencil size={20} />}
+                label="Edit artist & title"
+                onClick={() => {
+                  setEditing(t)
                   onClose()
                 }}
               />
@@ -180,6 +190,7 @@ export function TrackMenu({
         )}
       </Sheet>
       <AddToPlaylistSheet trackIds={adding ? [adding.id] : null} onClose={() => setAdding(null)} />
+      <EditTrackSheet track={editing} onClose={() => setEditing(null)} />
     </>
   )
 }
