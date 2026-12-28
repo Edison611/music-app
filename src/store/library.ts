@@ -10,6 +10,7 @@ import {
   writeAppDataJson,
   type DriveUser,
 } from '../lib/drive'
+import { mainArtists } from '../lib/artists'
 import { extractMetadata } from '../lib/metadata'
 import { toast } from './toast'
 
@@ -325,3 +326,13 @@ export const useLibrary = create<LibraryState>()((set, get) => {
       }),
   }
 })
+
+
+// Main artist per track (spelling variants merged, collabs under the first artist).
+// Cached on the tracks object so every screen shares one computation.
+let artistCache: { tracks: Record<string, Track>; map: Map<string, string> } | null = null
+export function mainArtistMap(tracks: Record<string, Track>): Map<string, string> {
+  if (artistCache?.tracks !== tracks) artistCache = { tracks, map: mainArtists(Object.values(tracks)) }
+  return artistCache.map
+}
+export const useMainArtists = () => mainArtistMap(useLibrary((s) => s.tracks))

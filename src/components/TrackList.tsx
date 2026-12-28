@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { cn } from '../lib/cn'
 import type { Track } from '../lib/db'
 import { formatTime } from '../lib/parse'
+import { useMainArtists } from '../store/library'
 import { useNav } from '../store/nav'
 import { currentTrackId, usePlayer } from '../store/player'
 import { Artwork } from './Artwork'
@@ -108,6 +109,7 @@ export function TrackMenu({
   const addToQueue = usePlayer((s) => s.addToQueue)
   const push = useNav((s) => s.push)
   const setNowPlaying = useNav((s) => s.setNowPlaying)
+  const mainArtist = useMainArtists()
   const [adding, setAdding] = useState<Track | null>(null)
 
   const t = target?.track
@@ -145,7 +147,7 @@ export function TrackMenu({
                   label="Go to artist"
                   onClick={act(() => {
                     setNowPlaying(false)
-                    push({ type: 'artist', name: t.artist })
+                    push({ type: 'artist', name: mainArtist.get(t.id) ?? t.artist })
                   })}
                 />
               )}

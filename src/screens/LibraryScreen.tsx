@@ -1,12 +1,12 @@
 import { ArrowDownUp, ChevronRight, Folder, Search, X } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { Collage } from '../components/Artwork'
 import { Header, PlayButtons, StatusBanner } from '../components/Chrome'
 import { TrackList } from '../components/TrackList'
 import { cn } from '../lib/cn'
 import type { Track } from '../lib/db'
 import { plural, sortKey } from '../lib/parse'
-import { useLibrary } from '../store/library'
+import { useLibrary, useMainArtists } from '../store/library'
 import { useNav } from '../store/nav'
 import { usePlayer } from '../store/player'
 
@@ -29,12 +29,14 @@ function writePref(key: string, v: string) {
   }
 }
 
-export function sortTracks(tracks: Track[], sort: Sort): Track[] {
+export function sortTracks(tracks: Track[], sort: Sort, artistOf: (t: Track) => string = (t) => t.artist): Track[] {
   const a = tracks.slice()
   if (sort === 'recent') a.sort((x, y) => y.addedAt - x.addedAt || x.title.localeCompare(y.title))
   if (sort === 'title') a.sort((x, y) => sortKey(x.title).localeCompare(sortKey(y.title)))
   if (sort === 'artist')
-    a.sort((x, y) => sortKey(x.artist).localeCompare(sortKey(y.artist)) || sortKey(x.title).localeCompare(sortKey(y.title)))
+    a.sort(
+      (x, y) => sortKey(artistOf(x)).localeCompare(sortKey(artistOf(y))) || sortKey(x.title).localeCompare(sortKey(y.title)),
+    )
   return a
 }
 
@@ -58,16 +60,18 @@ export function LibraryScreen() {
     writePref('tunes.sort', next)
   }
 
+  const mainArtist = useMainArtists()
+  const artistOf = useCallback((t: Track) => mainArtist.get(t.id) ?? t.artist, [mainArtist])
   const all = useMemo(() => Object.values(tracksById), [tracksById])
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     const base = q
-      ? all.filter((t) => `${t.title} ${t.artist} ${t.album ?? ''} ${t.fileName}`.toLowerCase().includes(q))
+      ? all.filter((t) => `${t.title} ${t.artist} ${artistOf(t)} ${t.album ?? ''} ${t.fileName}`.toLowerCase().includes(q))
       : all
-    return sortTracks(base, sort)
-  }, [all, query, sort])
+    return sortTracks(base, sort, artistOf)
+  }, [all, query, sort, artistOf])
 
-  const artists = useMemo(() => groupBy(filtered, (t) => t.artist), [filtered])
+  const artists = useMemo(() => groupBy(filtered, artistOf), [filtered, artistOf])
   const folders = useMemo(() => groupBy(filtered.filter((t) => t.folder), (t) => t.folder.split('/')[0]), [filtered])
 
   const ids = filtered.map((t) => t.id)
