@@ -1,4 +1,4 @@
-import { ChevronDown, Ellipsis, ListMusic, Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, X } from 'lucide-react'
+import { ChevronDown, Ellipsis, ListMusic, Pause, Play, Repeat, Repeat1, RotateCcw, RotateCw, Shuffle, SkipBack, SkipForward, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useArtUrl } from '../lib/art'
 import { cn } from '../lib/cn'
@@ -62,7 +62,11 @@ export function NowPlaying() {
         </div>
         <Scrubber fallbackDuration={track.duration} />
         <Controls />
-        <div className="-mt-1 flex justify-end">
+        <div className="-mt-1 flex items-center justify-between">
+          <div className="-ml-2 flex items-center">
+            <SkipSeconds by={-10} fallbackDuration={track.duration} />
+            <SkipSeconds by={10} fallbackDuration={track.duration} />
+          </div>
           <button
             aria-label="Queue"
             onClick={() => setShowQueue((v) => !v)}
@@ -153,6 +157,27 @@ function Controls() {
         {repeat !== 'off' && <Dot />}
       </button>
     </div>
+  )
+}
+
+function SkipSeconds({ by, fallbackDuration }: { by: number; fallbackDuration?: number }) {
+  const Icon = by < 0 ? RotateCcw : RotateCw
+  const onClick = () => {
+    const { position, duration, seek } = usePlayer.getState()
+    const d = duration || fallbackDuration || 0
+    seek(Math.max(0, d ? Math.min(d - 0.5, position + by) : position + by))
+  }
+  return (
+    <button
+      aria-label={by < 0 ? `Back ${-by} seconds` : `Forward ${by} seconds`}
+      onClick={onClick}
+      className="press relative p-2 text-white/70"
+    >
+      <Icon size={26} strokeWidth={1.75} />
+      <span className="absolute inset-0 flex items-center justify-center pt-[1px] text-[9px] font-bold">
+        {Math.abs(by)}
+      </span>
+    </button>
   )
 }
 
