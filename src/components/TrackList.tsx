@@ -1,5 +1,5 @@
-import { ArrowDown, ArrowUp, Ellipsis, ListEnd, ListPlus, ListStart, MicVocal, Pencil, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { ArrowDown, ArrowUp, Ellipsis, GripVertical, ListEnd, ListPlus, ListStart, MicVocal, Pencil, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { cn } from '../lib/cn'
 import type { Track } from '../lib/db'
 import { formatTime } from '../lib/parse'
@@ -30,12 +30,30 @@ export function TrackList({
   const current = usePlayer(currentTrackId)
   const isPlaying = usePlayer((s) => s.isPlaying)
   const [menu, setMenu] = useState<{ track: Track; index: number } | null>(null)
+  const { drag, handleProps } = useDragReorder(tracks.length, playlist?.onMove)
+
+  const rowStyle = (i: number): CSSProperties | undefined => {
+    if (!drag) return undefined
+    const { from, to, dy, rowH } = drag
+    if (i === from) return { transform: `translateY(${dy}px)`, position: 'relative', zIndex: 10 }
+    if (from < to && i > from && i <= to) return { transform: `translateY(${-rowH}px)` }
+    if (to < from && i >= to && i < from) return { transform: `translateY(${rowH}px)` }
+    return undefined
+  }
 
   return (
     <>
       <ul>
         {tracks.map((t, i) => (
-          <li key={`${t.id}-${i}`} className="row">
+          <li
+            key={`${t.id}-${i}`}
+            style={rowStyle(i)}
+            className={cn(
+              'row',
+              drag && drag.from !== i && 'transition-transform duration-150',
+              drag?.from === i && 'rounded-lg bg-surface-2 shadow-xl shadow-black/50',
+            )}
+          >
             <div
               role="button"
               tabIndex={0}
@@ -64,10 +82,19 @@ export function TrackList({
                   e.stopPropagation()
                   setMenu({ track: t, index: i })
                 }}
-                className="-mr-2 p-2 text-white/60 active:text-white"
+                className={cn('p-2 text-white/60 active:text-white', !playlist && '-mr-2')}
               >
                 <Ellipsis size={20} />
               </button>
+              {playlist && (
+                <span
+                  aria-label="Drag to reorder"
+                  {...handleProps(i)}
+                  className="-mr-2 cursor-grab touch-none p-2 text-white/40 select-none active:text-white"
+                >
+                  <GripVertical size={20} />
+                </span>
+              )}
             </div>
           </li>
         ))}
@@ -81,6 +108,106 @@ export function TrackList({
       />
     </>
   )
+}
+
+interface DragState {
+  from: number
+  to: number
+  /** Pointer offset from where the drag started, including any auto-scroll. */
+  dy: number
+  rowH: number
+}
+
+/**
+ * Drag a row by its handle to a new position. Rows are all the same height, so the
+ * target index is just the offset divided by row height. Scrolls the page when the
+ * finger nears the top or bottom edge so long playlists can be reordered too.
+ */
+function useDragReorder(count: number, onMove?: (from: number, to: number) => void) {
+  const [drag, setDrag] = useState<DragState | null>(null)
+  const session = useRef<{
+    from: number
+    to: number
+    rowH: number
+    startY: number
+    startScroll: number
+    lastY: number
+    scroller: HTMLElement | null
+    raf: number
+  } | null>(null)
+
+  const update = () => {
+    const s = session.current
+    if (!s) return
+    const dy = s.lastY - s.startY + ((s.scroller?.scrollTop ?? 0) - s.startScroll)
+    const to = Math.max(0, Math.min(count - 1, s.from + Math.round(dy / s.rowH)))
+    s.to = to
+    setDrag({ from: s.from, to, dy, rowH: s.rowH })
+  }
+
+  const autoScroll = () => {
+    const s = session.current
+    if (!s) return
+    const el = s.scroller
+    if (el) {
+      const r = el.getBoundingClientRect()
+      const edge = 70
+      const speed =
+        s.lastY < r.top + edge ? -(r.top + edge - s.lastY) / 4 : s.lastY > r.bottom - edge ? (s.lastY - (r.bottom - edge)) / 4 : 0
+      if (speed) {
+        const before = el.scrollTop
+        el.scrollTop += Math.max(-18, Math.min(18, speed))
+        if (el.scrollTop !== before) update()
+      }
+    }
+    s.raf = requestAnimationFrame(autoScroll)
+  }
+
+  const end = (commit: boolean) => {
+    const s = session.current
+    if (!s) return
+    cancelAnimationFrame(s.raf)
+    session.current = null
+    setDrag(null)
+    if (commit && s.to !== s.from) onMove?.(s.from, s.to)
+  }
+
+  // Stop the auto-scroll loop if the list unmounts mid-drag.
+  useEffect(() => () => cancelAnimationFrame(session.current?.raf ?? 0), [])
+
+  const handleProps = (i: number) => ({
+    onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    onPointerDown: (e: ReactPointerEvent<HTMLElement>) => {
+      if (!onMove || (e.pointerType === 'mouse' && e.button !== 0)) return
+      e.preventDefault()
+      e.stopPropagation()
+      e.currentTarget.setPointerCapture(e.pointerId)
+      const row = e.currentTarget.closest('li')
+      const scroller = e.currentTarget.closest('main')
+      session.current = {
+        from: i,
+        to: i,
+        rowH: row?.getBoundingClientRect().height || 64,
+        startY: e.clientY,
+        startScroll: scroller?.scrollTop ?? 0,
+        lastY: e.clientY,
+        scroller,
+        raf: 0,
+      }
+      navigator.vibrate?.(10)
+      update()
+      session.current.raf = requestAnimationFrame(autoScroll)
+    },
+    onPointerMove: (e: ReactPointerEvent<HTMLElement>) => {
+      if (!session.current) return
+      session.current.lastY = e.clientY
+      update()
+    },
+    onPointerUp: () => end(true),
+    onPointerCancel: () => end(false),
+  })
+
+  return { drag, handleProps }
 }
 
 function PlayingBars() {
