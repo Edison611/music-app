@@ -170,7 +170,28 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     if (!get().account || !navigator.onLine) return
     const meta = (await kvGet<PlaylistMeta>('playlistMeta')) ?? { updatedAt: 0, dirty: false }
     const remoteFile = await findAppDataFile(PLAYLIST_FILE)
-    const remote = remoteFile ? await readAppDataJson<PlaylistFile>(remoteFile.id).catch(() => null) : null
+    // A failed read must abort the sync. Treating it as "nothing on Drive" would upload this device's list over it.
+    const remote = remoteFile ? await readAppDataJson<PlaylistFile>(remoteFile.id) : null
+    if (remote && !Array.isArray(remote.playlists)) throw new Error('playlists.json on Drive is malformed')
+
+    if (remote && !meta.remoteId) {
+      // First sync on this device (fresh install or cleared storage): never overwrite Drive.
+      // Keep Drive's playlists and add any made here before the sync finished.
+      const remoteIds = new Set(remote.playlists.map((p) => p.id))
+      const localOnly = Object.values(get().playlists).filter((p) => !remoteIds.has(p.id))
+      const merged = [...remote.playlists, ...localOnly]
+      const tx = (await db()).transaction('playlists', 'readwrite')
+      await Promise.all([...remote.playlists.map((p) => tx.store.put(p)), tx.done])
+      set({ playlists: Object.fromEntries(merged.map((p) => [p.id, p])) })
+      if (localOnly.length) {
+        const body: PlaylistFile = { version: 1, updatedAt: Date.now(), playlists: merged }
+        await writeAppDataJson(PLAYLIST_FILE, body, remoteFile!.id)
+        await kvSet('playlistMeta', { updatedAt: body.updatedAt, dirty: false, remoteId: remoteFile!.id })
+      } else {
+        await kvSet('playlistMeta', { updatedAt: remote.updatedAt, dirty: false, remoteId: remoteFile!.id })
+      }
+      return
+    }
 
     if (remote && remote.updatedAt > meta.updatedAt) {
       const tx = (await db()).transaction('playlists', 'readwrite')
@@ -266,6 +287,11 @@ export const useLibrary = create<LibraryState>()((set, get) => {
       if (e instanceof SignedOutError) throw e
       console.warn('edits sync failed', e)
     })
+    // Before downloads, so a fresh install shows its playlists right away (songs fill in as they arrive).
+    await syncPlaylists().catch((e) => {
+      if (e instanceof SignedOutError) throw e
+      console.warn('playlist sync failed', e)
+    })
     const remote = await listAudioRecursive(folder.id)
     const local = get().tracks
     const remoteIds = new Set(remote.map((f) => f.id))
@@ -336,7 +362,6 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     // Two parallel downloads: fast enough, gentle on iPhone memory.
     await Promise.all([worker(), worker()])
 
-    await syncPlaylists().catch((e) => console.warn('playlist sync failed', e))
     await syncListens().catch((e) => console.warn('listening stats sync failed', e))
     await uploadLibrary().catch((e) => console.warn('library upload failed', e))
 
