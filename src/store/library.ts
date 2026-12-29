@@ -12,6 +12,7 @@ import {
 } from '../lib/drive'
 import { mainArtists } from '../lib/artists'
 import { extractMetadata } from '../lib/metadata'
+import { syncListens } from '../lib/stats'
 import { toast } from './toast'
 
 export interface Folder {
@@ -336,6 +337,7 @@ export const useLibrary = create<LibraryState>()((set, get) => {
     await Promise.all([worker(), worker()])
 
     await syncPlaylists().catch((e) => console.warn('playlist sync failed', e))
+    await syncListens().catch((e) => console.warn('listening stats sync failed', e))
     await uploadLibrary().catch((e) => console.warn('library upload failed', e))
 
     const lastSyncedAt = Date.now()

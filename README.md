@@ -5,6 +5,7 @@ A Spotify-style music player PWA for iPhone. Point it at a Google Drive folder a
 - **Drive is the source of truth.** Add, rename or delete songs in Drive and the app catches up the next time it opens online. Sub-folders show up as folders in the library.
 - **Offline:** audio is stored in the browser's IndexedDB. Playlists sync across devices through Drive's hidden app-data folder.
 - **Playback:** shuffle, repeat, queue, lock-screen and AirPods controls, and background play.
+- **Listening stats:** every listen is recorded on the device: song, when, time played, how it ended, where it was played from, and whether shuffle was on. Listens back up to the app-data folder as one `listens-YYYY-MM.json` file per month. There's no stats screen yet. See `src/lib/stats.ts`.
 - **Metadata:** ID3 tags when present. Otherwise the app parses `Artist - Title (Official Video).mp3` style filenames.
 
 ## One-time setup

@@ -129,25 +129,42 @@ export async function readAppDataJson<T>(id: string): Promise<T> {
   return (await res.json()) as T
 }
 
+/** All appDataFolder files whose name starts with `prefix`. */
+export async function listAppDataFiles(prefix: string): Promise<DriveFile[]> {
+  const files = await listAll(`name contains '${q(prefix)}' and trashed = false`, 'id,name,mimeType,modifiedTime', {
+    spaces: 'appDataFolder',
+  })
+  return files.filter((f) => f.name.startsWith(prefix))
+}
+
 export async function writeAppDataJson(name: string, data: unknown, existingId?: string): Promise<string> {
+  return (await writeAppDataFile(name, data, existingId)).id
+}
+
+/** Like writeAppDataJson, but also returns the new modifiedTime. */
+export async function writeAppDataFile(
+  name: string,
+  data: unknown,
+  existingId?: string,
+): Promise<{ id: string; modifiedTime?: string }> {
   const body = JSON.stringify(data)
   if (existingId) {
-    await driveFetch(`${UPLOAD}/files/${encodeURIComponent(existingId)}?uploadType=media`, {
+    const res = await driveFetch(`${UPLOAD}/files/${encodeURIComponent(existingId)}?uploadType=media&fields=id,modifiedTime`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body,
     })
-    return existingId
+    return (await res.json()) as { id: string; modifiedTime?: string }
   }
   const boundary = `tunes${Math.random().toString(36).slice(2)}`
   const multipart =
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n` +
     JSON.stringify({ name, parents: ['appDataFolder'] }) +
     `\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${boundary}--`
-  const res = await driveFetch(`${UPLOAD}/files?uploadType=multipart&fields=id`, {
+  const res = await driveFetch(`${UPLOAD}/files?uploadType=multipart&fields=id,modifiedTime`, {
     method: 'POST',
     headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
     body: multipart,
   })
-  return ((await res.json()) as { id: string }).id
+  return (await res.json()) as { id: string; modifiedTime?: string }
 }

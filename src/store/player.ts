@@ -1,8 +1,10 @@
 import { create } from 'zustand'
 import { getArtUrl } from '../lib/art'
-import { getAudio } from '../lib/db'
+import { getAudio, type ListenSource } from '../lib/db'
 import { shuffled } from '../lib/parse'
+import { finishListen, flushListen, hasListen, resetClock, startListen, tickListen } from '../lib/stats'
 import { useLibrary } from './library'
+import { useNav } from './nav'
 import { toast } from './toast'
 
 export type Repeat = 'off' | 'all' | 'one'
@@ -18,6 +20,8 @@ interface PlayerState {
   isPlaying: boolean
   position: number
   duration: number
+  /** Where the current context was started from, for listening stats. */
+  source: ListenSource
   playList(ids: string[], start?: number, opts?: { shuffle?: boolean }): void
   togglePlay(): void
   next(auto?: boolean): void
@@ -33,7 +37,7 @@ interface PlayerState {
 
 const STORAGE_KEY = 'tunes.player'
 
-type Persisted = Pick<PlayerState, 'queue' | 'context' | 'index' | 'shuffle' | 'repeat' | 'position'>
+type Persisted = Pick<PlayerState, 'queue' | 'context' | 'index' | 'shuffle' | 'repeat' | 'position' | 'source'>
 
 function loadPersisted(): Partial<Persisted> {
   try {
@@ -110,6 +114,7 @@ async function prepareNext() {
 }
 
 async function load(id: string, autoplay: boolean, startAt = 0) {
+  finishListen('switched') // no-op if 'ended' or Next already closed it
   const token = ++loadToken
   const url = await urlFor(id)
   if (token !== loadToken) {
@@ -136,9 +141,9 @@ async function load(id: string, autoplay: boolean, startAt = 0) {
 }
 
 function persist() {
-  const { queue, context, index, shuffle, repeat, position } = usePlayer.getState()
+  const { queue, context, index, shuffle, repeat, position, source } = usePlayer.getState()
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ queue, context, index, shuffle, repeat, position }))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ queue, context, index, shuffle, repeat, position, source }))
   } catch {
     /* storage full / private mode */
   }
@@ -161,10 +166,13 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     isPlaying: false,
     position: restored.position ?? 0,
     duration: 0,
+    source: restored.source ?? { type: 'library' },
 
     playList(ids, start, opts = {}) {
       if (!ids.length) return
       unlock()
+      queuedIds.clear()
+      set({ source: sourceFromNav() })
       const shuffle = opts.shuffle ?? get().shuffle
       let queue = ids
       let index = start ?? 0
@@ -193,7 +201,10 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     next(auto = false) {
       const { queue, index, repeat, shuffle, context } = get()
       if (!queue.length) return
-      if (!auto) unlock()
+      if (!auto) {
+        unlock()
+        finishListen('skipped')
+      }
       if (index + 1 < queue.length) return playAt(index + 1)
       if (repeat === 'all') {
         if (shuffle) set({ queue: shuffled(context) })
@@ -210,7 +221,10 @@ export const usePlayer = create<PlayerState>()((set, get) => {
       if (!queue.length) return
       unlock()
       if (audio.currentTime > 3 || (index === 0 && repeat !== 'all')) {
+        // Restarting the song counts as a new listen.
+        finishListen('switched')
         audio.currentTime = 0
+        if (!audio.paused) beginListen()
         return
       }
       playAt(index > 0 ? index - 1 : queue.length - 1)
@@ -251,6 +265,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     playNext(ids) {
       const { queue, index } = get()
       if (!queue.length) return get().playList(ids)
+      for (const id of ids) queuedIds.add(id)
       set({ queue: [...queue.slice(0, index + 1), ...ids, ...queue.slice(index + 1)] })
       persist()
       void refreshPrepared()
@@ -260,6 +275,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     addToQueue(ids) {
       const { queue } = get()
       if (!queue.length) return get().playList(ids)
+      for (const id of ids) queuedIds.add(id)
       set({ queue: [...queue, ...ids] })
       persist()
       void refreshPrepared()
@@ -284,11 +300,55 @@ async function refreshPrepared() {
   await prepareNext()
 }
 
+// ---------- listening stats ----------
+
+/** Songs added with Play next / Add to queue; their listens are tagged source 'queue'. */
+const queuedIds = new Set<string>()
+
+function sourceFromNav(): ListenSource {
+  const top = useNav.getState().stack.at(-1)
+  if (top?.type === 'playlist') {
+    return { type: 'playlist', id: top.id, name: useLibrary.getState().playlists[top.id]?.name ?? '' }
+  }
+  if (top?.type === 'artist') return { type: 'artist', name: top.name }
+  if (top?.type === 'folder') return { type: 'folder', path: top.path }
+  return { type: 'library' }
+}
+
+function beginListen() {
+  const id = loadedId
+  const t = id ? useLibrary.getState().tracks[id] : undefined
+  if (!id || !t) return
+  const queued = queuedIds.delete(id)
+  const { source, shuffle } = usePlayer.getState()
+  const d = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : t.duration
+  startListen(
+    {
+      trackId: id,
+      title: t.title,
+      artist: t.artist,
+      album: t.album,
+      durationMs: d ? Math.round(d * 1000) : undefined,
+      source: queued ? { type: 'queue' } : source,
+      shuffle,
+    },
+    audio.currentTime,
+  )
+  resetClock(audio.currentTime, !audio.paused)
+}
+
+// Save the in-progress listen when the app is backgrounded or closed, in case iOS kills it.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') flushListen()
+})
+window.addEventListener('pagehide', flushListen)
+
 // ---------- events ----------
 
 let lastPersist = 0
 audio.addEventListener('timeupdate', () => {
   if (!loadedId) return
+  if (isCurrentSource()) tickListen(audio.currentTime)
   usePlayer.setState({ position: audio.currentTime })
   if (Date.now() - lastPersist > 5000) {
     lastPersist = Date.now()
@@ -305,11 +365,22 @@ audio.addEventListener('play', () => {
 })
 audio.addEventListener('playing', () => {
   consecutiveErrors = 0
+  if (!isCurrentSource()) return
+  if (!hasListen(loadedId!)) beginListen()
+  else resetClock(audio.currentTime, true)
 })
 audio.addEventListener('pause', () => {
   usePlayer.setState({ isPlaying: false })
   persist()
   updatePositionState()
+  if (isCurrentSource()) {
+    tickListen(audio.currentTime)
+    resetClock(audio.currentTime, false)
+    flushListen()
+  }
+})
+audio.addEventListener('seeking', () => {
+  if (isCurrentSource()) resetClock(audio.currentTime, !audio.paused)
 })
 audio.addEventListener('seeked', updatePositionState)
 // Ignore events from the silent unlock clip or a superseded source.
@@ -317,9 +388,13 @@ const isCurrentSource = () => !!loadedId && audio.src === currentUrl
 
 audio.addEventListener('ended', () => {
   if (!isCurrentSource()) return
+  tickListen(audio.currentTime)
+  finishListen('finished')
   if (usePlayer.getState().repeat === 'one') {
     audio.currentTime = 0
     audio.play().catch(() => {})
+    // Each repeat is its own listen; 'playing' may not fire again if iOS never paused.
+    beginListen()
     return
   }
   usePlayer.getState().next(true)

@@ -41,18 +41,51 @@ interface Schema extends DBSchema {
   art: { key: string; value: StoredBinary }
   playlists: { key: string; value: Playlist }
   kv: { key: string; value: unknown }
+  listens: { key: string; value: Listen }
+}
+
+export type ListenEnd = 'finished' | 'skipped' | 'switched' | 'stopped'
+
+export type ListenSource =
+  | { type: 'library' }
+  | { type: 'playlist'; id: string; name: string }
+  | { type: 'artist'; name: string }
+  | { type: 'folder'; path: string }
+  | { type: 'queue' }
+
+/** One listen of one song. Synced to Drive as listens-YYYY-MM.json (see lib/stats.ts). */
+export interface Listen {
+  id: string
+  trackId: string
+  /** Title/artist/album as shown when listened, so stats survive renames and deletions. */
+  title: string
+  artist: string
+  album?: string
+  startedAt: number
+  /** Time actually played: excludes pauses and skipped-over parts. */
+  listenedMs: number
+  durationMs?: number
+  /** Counts as a play: listened at least 30 s, or half the song if shorter than a minute. */
+  counted: boolean
+  /** finished = played to the end, skipped = Next pressed, switched = another song started, stopped = app closed or never resumed. */
+  end: ListenEnd
+  source: ListenSource
+  shuffle: boolean
 }
 
 let dbPromise: Promise<IDBPDatabase<Schema>> | null = null
 
 export function db() {
-  dbPromise ??= openDB<Schema>('tunes', 1, {
-    upgrade(d) {
-      d.createObjectStore('tracks', { keyPath: 'id' })
-      d.createObjectStore('audio')
-      d.createObjectStore('art')
-      d.createObjectStore('playlists', { keyPath: 'id' })
-      d.createObjectStore('kv')
+  dbPromise ??= openDB<Schema>('tunes', 2, {
+    upgrade(d, oldVersion) {
+      if (oldVersion < 1) {
+        d.createObjectStore('tracks', { keyPath: 'id' })
+        d.createObjectStore('audio')
+        d.createObjectStore('art')
+        d.createObjectStore('playlists', { keyPath: 'id' })
+        d.createObjectStore('kv')
+      }
+      if (oldVersion < 2) d.createObjectStore('listens', { keyPath: 'id' })
     },
   })
   return dbPromise
@@ -100,7 +133,7 @@ export async function deleteTracks(ids: string[]) {
 
 export async function clearAll() {
   const d = await db()
-  const tx = d.transaction(['tracks', 'audio', 'art', 'playlists', 'kv'], 'readwrite')
+  const tx = d.transaction(['tracks', 'audio', 'art', 'playlists', 'kv', 'listens'], 'readwrite')
   await Promise.all([...tx.objectStoreNames].map((n) => tx.objectStore(n).clear()).concat(tx.done))
 }
 
