@@ -70,7 +70,7 @@ if (audioSession) {
 /** Element + page state, for the playback log. */
 const st = () =>
   `paused=${audio.paused} t=${audio.currentTime.toFixed(1)} ready=${audio.readyState} net=${audio.networkState} ` +
-  `muted=${audio.muted} vis=${document.visibilityState} session=${audioSession ? `${audioSession.type}/${audioSession.state ?? '?'}` : 'none'}`
+  `vis=${document.visibilityState} session=${audioSession ? `${audioSession.type}/${audioSession.state ?? '?'}` : 'none'}`
 
 /** play() with the outcome logged; iOS can reject it or resolve without actually playing. */
 function tryPlay(reason: string) {
@@ -91,89 +91,18 @@ function resume(reason: string) {
     load(queue[index], true, position)
     return
   }
-  if (holding) return endHold(true, reason)
   tryPlay(reason)
 }
 
-// ---------- muted hold (pausing while in the background) ----------
-
 /**
- * Once a home-screen app is paused in the background, iOS 18 won't play or even load
- * audio for it until it's reopened: play() resolves but the time stays stuck. So a
- * pause in the background doesn't really pause. The song keeps playing muted, pinned
- * to where it was paused, and play just unmutes it. Capped so a forgotten pause
- * doesn't drain the battery; after that it's a real pause.
+ * Pause, logged. Known iOS 26 limit: after a pause while the home-screen app is in the
+ * background, play() "succeeds" but no sound comes out until the app is reopened
+ * (WebKit bug 295518). Nothing a page can do fixes that, so this is a plain pause.
  */
-const HOLD_MAX_MS = 15 * 60_000
-let holding = false
-let holdAt = 0
-let holdTimer: ReturnType<typeof setTimeout> | undefined
-
-function beginHold(reason: string) {
-  holding = true
-  holdAt = audio.currentTime
-  audio.muted = true
-  plog('hold start', `${reason} at ${holdAt.toFixed(1)} ${st()}`)
-  tickListen(audio.currentTime)
-  resetClock(holdAt, false)
-  flushListen()
-  usePlayer.setState({ isPlaying: false, position: holdAt })
-  persist()
-  setPlaybackState('paused')
-  clearTimeout(holdTimer)
-  holdTimer = setTimeout(() => endHold(false, 'hold timeout'), HOLD_MAX_MS)
-}
-
-/** Leave the hold: `play` unmutes and carries on from the pause point, otherwise it becomes a real pause. */
-function endHold(play: boolean, reason: string) {
-  if (!holding) return
-  holding = false
-  clearTimeout(holdTimer)
-  plog(play ? 'hold → play' : 'hold → pause', `${reason} ${st()}`)
-  if (!play) audio.pause()
-  setTime(holdAt)
-  audio.muted = false
-  if (play) {
-    resetClock(holdAt, true)
-    usePlayer.setState({ isPlaying: true })
-    setPlaybackState('playing')
-  }
-  updatePositionState()
-}
-
-/** Pause requested: hold if in the background and playing, otherwise really pause. */
 function pauseFor(reason: string) {
-  if (holding) return
-  if (document.visibilityState === 'hidden' && !audio.paused && isCurrentSource()) return beginHold(reason)
   plog('pause()', reason)
   audio.pause()
 }
-
-document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') {
-    // Back in the app: a real pause works fine here.
-    endHold(false, 'app opened')
-  } else if (audio.paused && isCurrentSource() && !holding) {
-    // Paused in the app and then left it: start the hold now, while iOS still lets us play.
-    holding = true
-    holdAt = audio.currentTime
-    audio.muted = true
-    plog('hold start', `left app while paused at ${holdAt.toFixed(1)}`)
-    audio.play().then(
-      () => {
-        if (!holding) return
-        plog('hold playing', st())
-        clearTimeout(holdTimer)
-        holdTimer = setTimeout(() => endHold(false, 'hold timeout'), HOLD_MAX_MS)
-      },
-      (e: Error) => {
-        plog('hold play() REJECTED', `${e.name}: ${e.message}`)
-        holding = false
-        audio.muted = false
-      },
-    )
-  }
-})
 
 /**
  * iOS closes a home-screen app's audio session when a track plays to its natural end, and
@@ -246,13 +175,6 @@ async function prepareNext() {
 }
 
 function load(id: string, autoplay: boolean, startAt = 0) {
-  // Switching songs while held (e.g. Next on the lock screen): the element is still playing, so it can switch.
-  if (holding) {
-    holding = false
-    clearTimeout(holdTimer)
-    audio.muted = false
-    plog('hold → switch song')
-  }
   finishListen('switched') // no-op if the track end or Next already closed it
   const token = ++loadToken
   // Switch synchronously when the next track is ready: background timers and IndexedDB reads can be delayed.
@@ -339,7 +261,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     },
 
     togglePlay() {
-      if (holding || audio.paused || loadedId !== get().queue[get().index]) resume('app button')
+      if (audio.paused || loadedId !== get().queue[get().index]) resume('app button')
       else pauseFor('app button')
     },
 
@@ -365,15 +287,6 @@ export const usePlayer = create<PlayerState>()((set, get) => {
       const { index, queue, repeat } = get()
       if (!queue.length) return
       unlock()
-      // Restarting a held song plays it; going to the previous song is handled in load().
-      if (holding) {
-        if (holdAt > 3 || (index === 0 && repeat !== 'all')) holdAt = 0
-        else return playAt(index > 0 ? index - 1 : queue.length - 1)
-        finishListen('switched')
-        endHold(true, 'previous')
-        beginListen()
-        return
-      }
       if (audio.currentTime > 3 || (index === 0 && repeat !== 'all')) {
         // Restarting the song counts as a new listen.
         finishListen('switched')
@@ -385,7 +298,6 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     },
 
     seek(t) {
-      if (holding) holdAt = t
       if (loadedId === get().queue[get().index]) setTime(t)
       set({ position: t })
     },
@@ -503,11 +415,6 @@ window.addEventListener('pagehide', flushListen)
 let lastPersist = 0
 audio.addEventListener('timeupdate', () => {
   if (!loadedId) return
-  if (holding) {
-    // Keep the muted song pinned near the pause point (and away from its end).
-    if (audio.currentTime > holdAt + 3 || audio.currentTime < holdAt - 1) setTime(holdAt)
-    return
-  }
   if (isCurrentSource()) {
     // Fallback in case the loop's jump to 0:00 didn't fire 'seeking'.
     if (isWrap(audio.currentTime)) return onTrackEnd()
@@ -525,13 +432,12 @@ audio.addEventListener('loadedmetadata', () => {
   updatePositionState()
 })
 audio.addEventListener('play', () => {
-  if (holding) return
   if (loadedId) usePlayer.setState({ isPlaying: true })
   updatePositionState()
 })
 audio.addEventListener('playing', () => {
   consecutiveErrors = 0
-  if (!isCurrentSource() || holding) return
+  if (!isCurrentSource()) return
   if (!hasListen(loadedId!)) beginListen()
   else resetClock(audio.currentTime, true)
 })
@@ -547,10 +453,6 @@ audio.addEventListener('pause', () => {
 })
 audio.addEventListener('seeking', () => {
   if (!isCurrentSource()) return
-  if (holding) {
-    if (Math.abs(audio.currentTime - holdAt) > 1) setTime(holdAt) // e.g. the loop wrapped while held
-    return
-  }
   if (isWrap(audio.currentTime)) return onTrackEnd()
   lastTime = audio.currentTime
   resetClock(audio.currentTime, !audio.paused)
@@ -613,8 +515,7 @@ function updatePositionState() {
   const d = audio.duration
   if (!Number.isFinite(d) || d <= 0) return
   try {
-    const position = holding ? holdAt : audio.currentTime
-    navigator.mediaSession.setPositionState({ duration: d, position: Math.min(position, d), playbackRate: 1 })
+    navigator.mediaSession.setPositionState({ duration: d, position: Math.min(audio.currentTime, d), playbackRate: 1 })
   } catch {
     /* ignore */
   }
@@ -640,8 +541,7 @@ function registerMediaHandlers() {
   }
   // 'play' must always play: toggling could pause if iOS and the element disagree about the state.
   set('play', logged('play', () => resume('lock screen')))
-  // While held, iOS may still think it's playing and send 'pause' for a tap on play.
-  set('pause', logged('pause', () => (holding ? resume('lock screen (pause while held)') : pauseFor('lock screen'))))
+  set('pause', logged('pause', () => pauseFor('lock screen')))
   set('nexttrack', logged('next', () => usePlayer.getState().next()))
   set('previoustrack', logged('previous', () => usePlayer.getState().prev()))
   set('seekto', logged('seekto', (d) => d.seekTime != null && usePlayer.getState().seek(d.seekTime)))
@@ -659,7 +559,7 @@ audio.addEventListener('playing', () => {
 function setPlaybackState(s: MediaSessionPlaybackState) {
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = s
 }
-audio.addEventListener('play', () => setPlaybackState(holding ? 'paused' : 'playing'))
+audio.addEventListener('play', () => setPlaybackState('playing'))
 audio.addEventListener('pause', () => setPlaybackState('paused'))
 
 // ---------- playback log ----------
@@ -681,7 +581,7 @@ audio.addEventListener('playing', () => {
   const from = audio.currentTime
   clearTimeout(progressTimer)
   progressTimer = setTimeout(() => {
-    if (audio.paused || !isCurrentSource() || holding) return
+    if (audio.paused || !isCurrentSource()) return
     const moved = audio.currentTime - from
     plog(moved > 0.5 ? 'progress ok' : 'STUCK: playing but time not moving', `moved=${moved.toFixed(1)}s ${st()}`)
   }, 2500)
