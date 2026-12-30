@@ -123,6 +123,13 @@ export function SettingsScreen() {
         </Section>
       )}
 
+      <Section title="About">
+        <div className="space-y-1.5 px-4 py-3 text-[14px]">
+          <Line label="Version" value={`${__APP_VERSION__} (${__BUILD__.commit})`} />
+          <Line label="Built" value={formatBuildTime(__BUILD__.time)} />
+        </div>
+      </Section>
+
       <p className="px-6 pt-4 text-center text-[12px] text-white/30">
         Tunes reads your Drive folder and keeps a copy of each song on this device for offline play.
       </p>
@@ -195,6 +202,10 @@ function Line({ label, value }: { label: string; value: string }) {
       <span className="text-right">{value}</span>
     </div>
   )
+}
+
+function formatBuildTime(iso: string) {
+  return new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
 function timeAgo(ts: number) {
