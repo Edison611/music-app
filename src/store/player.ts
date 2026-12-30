@@ -91,6 +91,22 @@ function resume(reason: string) {
     load(queue[index], true, position)
     return
   }
+  // In a backgrounded home-screen app, a paused element "plays" with its time stuck and no
+  // sound (iOS 18). Reloading the same source rebuilds the pipeline, which does play.
+  if (document.visibilityState === 'hidden') reloadAndPlay(reason)
+  else tryPlay(reason)
+}
+
+/** Re-set the current source and continue from the same position. */
+function reloadAndPlay(reason: string) {
+  if (!currentUrl || !loadedId) return tryPlay(reason)
+  const at = audio.currentTime
+  plog('reload + play', `${reason} at ${at.toFixed(1)}`)
+  // lastTime 0 until the seek below, so the jump to 0:00 during reload isn't taken for a track end.
+  lastTime = 0
+  if (!audio.paused) audio.pause()
+  audio.src = currentUrl // setting src always reloads, even to the same value
+  audio.addEventListener('loadedmetadata', () => setTime(at), { once: true })
   tryPlay(reason)
 }
 
@@ -569,14 +585,25 @@ window.addEventListener('pageshow', (e) => plog('pageshow', `persisted=${e.persi
 
 // iOS can report 'playing' while the time stays stuck; check that it really moves.
 let progressTimer: ReturnType<typeof setTimeout> | undefined
+let stuckRetried = false
 audio.addEventListener('playing', () => {
   if (!isCurrentSource()) return
   const from = audio.currentTime
   clearTimeout(progressTimer)
   progressTimer = setTimeout(() => {
-    if (audio.paused) return
+    if (audio.paused || !isCurrentSource()) return
     const moved = audio.currentTime - from
-    plog(moved > 0.5 ? 'progress ok' : 'STUCK: playing but time not moving', `moved=${moved.toFixed(1)}s ${st()}`)
+    if (moved > 0.5) {
+      stuckRetried = false
+      plog('progress ok', `moved=${moved.toFixed(1)}s ${st()}`)
+      return
+    }
+    plog('STUCK: playing but time not moving', `moved=${moved.toFixed(1)}s ${st()}`)
+    // Covers being stuck in the foreground too. Once per episode, so it can't loop.
+    if (!stuckRetried) {
+      stuckRetried = true
+      reloadAndPlay('stuck')
+    }
   }, 2500)
 })
 
