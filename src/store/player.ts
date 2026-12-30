@@ -55,6 +55,38 @@ const audio = new Audio()
 audio.preload = 'auto'
 audio.setAttribute('playsinline', '')
 
+// Tell iOS this is a music player. With the default ('auto' → ambient), a home-screen app
+// paused from the lock screen or by another app often can't resume until it's reopened.
+const audioSession = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
+if (audioSession) {
+  try {
+    audioSession.type = 'playback'
+  } catch {
+    /* unsupported */
+  }
+}
+
+/**
+ * iOS closes a home-screen app's audio session when a track plays to its natural end, and
+ * won't let a backgrounded app reopen it: the next song loads but stays paused (WebKit bug
+ * 261858). So tracks play with loop on and never "end"; the jump back to 0:00 is the end.
+ */
+/** Last position seen while playing; a jump from near the end back to ~0 that the app didn't make is the loop. */
+let lastTime = 0
+
+/** Every seek the app makes goes through here. Setting lastTime first means it never looks like a wrap. */
+function setTime(t: number) {
+  lastTime = t
+  audio.currentTime = t
+}
+
+function isWrap(to: number) {
+  const from = lastTime
+  if (!(from > 3 && to < 1.5 && from - to > 2)) return false
+  const d = audio.duration
+  return !Number.isFinite(d) || from > d - 30
+}
+
 let loadedId: string | null = null
 let currentUrl: string | null = null
 let prepared: { id: string; url: string } | null = null
@@ -67,6 +99,7 @@ function unlock() {
   if (unlocked) return
   unlocked = true
   if (!audio.src) {
+    audio.loop = false
     audio.src = silentWavUrl()
     audio.play().catch(() => {})
   }
@@ -92,17 +125,7 @@ function silentWavUrl(): string {
   return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }))
 }
 
-async function urlFor(id: string): Promise<string | null> {
-  if (prepared?.id === id) {
-    const { url } = prepared
-    prepared = null
-    return url
-  }
-  const blob = await getAudio(id)
-  return blob ? URL.createObjectURL(blob) : null
-}
-
-/** Pre-create the next track's URL so 'ended' can switch synchronously (matters in background). */
+/** Pre-create the next track's URL so the track end can switch synchronously (matters in background). */
 async function prepareNext() {
   const { queue, index, repeat } = usePlayer.getState()
   const nextId = queue[index + 1] ?? (repeat === 'all' ? queue[0] : undefined)
@@ -113,26 +136,38 @@ async function prepareNext() {
   prepared = { id: nextId, url: URL.createObjectURL(blob) }
 }
 
-async function load(id: string, autoplay: boolean, startAt = 0) {
-  finishListen('switched') // no-op if 'ended' or Next already closed it
+function load(id: string, autoplay: boolean, startAt = 0) {
+  finishListen('switched') // no-op if the track end or Next already closed it
   const token = ++loadToken
-  const url = await urlFor(id)
-  if (token !== loadToken) {
-    if (url) URL.revokeObjectURL(url)
-    return
+  // Switch synchronously when the next track is ready: background timers and IndexedDB reads can be delayed.
+  if (prepared?.id === id) {
+    const { url } = prepared
+    prepared = null
+    return apply(id, url, autoplay, startAt)
   }
-  if (!url) {
-    // Song was removed from the library; move on.
-    consecutiveErrors++
-    if (autoplay && consecutiveErrors < usePlayer.getState().queue.length) usePlayer.getState().next(true)
-    return
-  }
+  void getAudio(id).then((blob) => {
+    if (token !== loadToken) return
+    if (!blob) {
+      // Song was removed from the library; move on.
+      consecutiveErrors++
+      if (autoplay && consecutiveErrors < usePlayer.getState().queue.length) usePlayer.getState().next(true)
+      return
+    }
+    apply(id, URL.createObjectURL(blob), autoplay, startAt)
+  })
+}
+
+function apply(id: string, url: string, autoplay: boolean, startAt: number) {
   if (currentUrl) URL.revokeObjectURL(currentUrl)
   currentUrl = url
   loadedId = id
+  // Pause before switching: pausing keeps the audio session open, a natural end closes it.
+  if (!audio.paused) audio.pause()
+  audio.loop = true
+  lastTime = 0
   audio.src = url
   if (startAt > 0) {
-    audio.addEventListener('loadedmetadata', () => (audio.currentTime = startAt), { once: true })
+    audio.addEventListener('loadedmetadata', () => setTime(startAt), { once: true })
   }
   usePlayer.setState({ position: startAt, duration: useLibrary.getState().tracks[id]?.duration ?? 0 })
   if (autoplay) audio.play().catch((e) => console.warn('play() rejected', e))
@@ -223,7 +258,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
       if (audio.currentTime > 3 || (index === 0 && repeat !== 'all')) {
         // Restarting the song counts as a new listen.
         finishListen('switched')
-        audio.currentTime = 0
+        setTime(0)
         if (!audio.paused) beginListen()
         return
       }
@@ -231,7 +266,7 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     },
 
     seek(t) {
-      if (loadedId === get().queue[get().index]) audio.currentTime = t
+      if (loadedId === get().queue[get().index]) setTime(t)
       set({ position: t })
     },
 
@@ -348,7 +383,12 @@ window.addEventListener('pagehide', flushListen)
 let lastPersist = 0
 audio.addEventListener('timeupdate', () => {
   if (!loadedId) return
-  if (isCurrentSource()) tickListen(audio.currentTime)
+  if (isCurrentSource()) {
+    // Fallback in case the loop's jump to 0:00 didn't fire 'seeking'.
+    if (isWrap(audio.currentTime)) return onTrackEnd()
+    tickListen(audio.currentTime)
+    lastTime = audio.currentTime
+  }
   usePlayer.setState({ position: audio.currentTime })
   if (Date.now() - lastPersist > 5000) {
     lastPersist = Date.now()
@@ -380,24 +420,37 @@ audio.addEventListener('pause', () => {
   }
 })
 audio.addEventListener('seeking', () => {
-  if (isCurrentSource()) resetClock(audio.currentTime, !audio.paused)
+  if (!isCurrentSource()) return
+  if (isWrap(audio.currentTime)) return onTrackEnd()
+  lastTime = audio.currentTime
+  resetClock(audio.currentTime, !audio.paused)
 })
 audio.addEventListener('seeked', updatePositionState)
 // Ignore events from the silent unlock clip or a superseded source.
 const isCurrentSource = () => !!loadedId && audio.src === currentUrl
 
-audio.addEventListener('ended', () => {
-  if (!isCurrentSource()) return
-  tickListen(audio.currentTime)
+/** A track reached its end. With loop on, the element has already jumped back to 0:00 and keeps playing. */
+function onTrackEnd() {
+  lastTime = 0
   finishListen('finished')
   if (usePlayer.getState().repeat === 'one') {
-    audio.currentTime = 0
-    audio.play().catch(() => {})
-    // Each repeat is its own listen; 'playing' may not fire again if iOS never paused.
+    // The loop already restarted it; each repeat is its own listen.
+    resetClock(audio.currentTime, !audio.paused)
     beginListen()
     return
   }
   usePlayer.getState().next(true)
+}
+
+// Only fires if loop was off (e.g. a browser that ignores it).
+audio.addEventListener('ended', () => {
+  if (!isCurrentSource()) return
+  tickListen(audio.currentTime)
+  if (usePlayer.getState().repeat === 'one') {
+    setTime(0)
+    audio.play().catch(() => {})
+  }
+  onTrackEnd()
 })
 audio.addEventListener('error', () => {
   if (!isCurrentSource()) return
