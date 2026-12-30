@@ -1,10 +1,11 @@
-import { ChevronRight, ClipboardCopy, Folder, HardDrive, LogOut, RefreshCw } from 'lucide-react'
+import { ChevronRight, ClipboardCopy, Folder, HardDrive, LogOut, RefreshCw, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Header, StatusBanner } from '../components/Chrome'
 import { Sheet, SheetItem } from '../components/Sheet'
 import { startSignIn } from '../lib/auth'
 import type { Track } from '../lib/db'
 import { formatBytes, sortKey } from '../lib/parse'
+import { clearPlaylog, playlogText } from '../lib/playlog'
 import { useLibrary, useMainArtists } from '../store/library'
 import { useNav } from '../store/nav'
 import { toast } from '../store/toast'
@@ -25,15 +26,19 @@ async function copyArtistList(tracks: Record<string, Track>, mainArtist: Map<str
       ].join('\n'),
     )
     .join('\n\n')
+  await copyText(text, `Copied ${groups.size} artists`)
+}
+
+async function copyText(text: string, done: string) {
   try {
     await navigator.clipboard.writeText(text)
-    toast(`Copied ${groups.size} artists`)
+    toast(done)
   } catch {
     // Clipboard blocked (e.g. older iOS): fall back to the share sheet.
     try {
       await navigator.share({ text })
     } catch {
-      toast("Couldn't copy the list")
+      toast("Couldn't copy")
     }
   }
 }
@@ -128,6 +133,15 @@ export function SettingsScreen() {
           <Line label="Version" value={`${__APP_VERSION__} (${__BUILD__.commit})`} />
           <Line label="Built" value={formatBuildTime(__BUILD__.time)} />
         </div>
+        <Row icon={<ClipboardCopy size={20} />} label="Copy playback log" onClick={() => void copyText(playlogText(), 'Copied playback log')} />
+        <Row
+          icon={<Trash2 size={20} />}
+          label="Clear playback log"
+          onClick={() => {
+            clearPlaylog()
+            toast('Playback log cleared')
+          }}
+        />
       </Section>
 
       <p className="px-6 pt-4 text-center text-[12px] text-white/30">

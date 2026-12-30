@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import { getArtUrl } from '../lib/art'
 import { getAudio, type ListenSource } from '../lib/db'
 import { shuffled } from '../lib/parse'
+import { plog } from '../lib/playlog'
 import { finishListen, flushListen, hasListen, resetClock, startListen, tickListen } from '../lib/stats'
 import { useLibrary } from './library'
 import { useNav } from './nav'
@@ -57,13 +58,40 @@ audio.setAttribute('playsinline', '')
 
 // Tell iOS this is a music player. With the default ('auto' → ambient), a home-screen app
 // paused from the lock screen or by another app often can't resume until it's reopened.
-const audioSession = (navigator as Navigator & { audioSession?: { type: string } }).audioSession
+const audioSession = (navigator as Navigator & { audioSession?: { type: string; state?: string } }).audioSession
 if (audioSession) {
   try {
     audioSession.type = 'playback'
   } catch {
     /* unsupported */
   }
+}
+
+/** Element + page state, for the playback log. */
+const st = () =>
+  `paused=${audio.paused} t=${audio.currentTime.toFixed(1)} ready=${audio.readyState} net=${audio.networkState} ` +
+  `vis=${document.visibilityState} session=${audioSession ? `${audioSession.type}/${audioSession.state ?? '?'}` : 'none'}`
+
+/** play() with the outcome logged; iOS can reject it or resolve without actually playing. */
+function tryPlay(reason: string) {
+  plog('play()', `${reason} ${st()}`)
+  audio.play().then(
+    () => plog('play() resolved', reason),
+    (e: Error) => plog('play() REJECTED', `${reason} ${e.name}: ${e.message}`),
+  )
+}
+
+/** Start or continue the current song (never toggles). */
+function resume(reason: string) {
+  const { queue, index, position } = usePlayer.getState()
+  if (!queue.length) return
+  unlock()
+  if (loadedId !== queue[index]) {
+    plog('resume: loading', reason)
+    load(queue[index], true, position)
+    return
+  }
+  tryPlay(reason)
 }
 
 /**
@@ -170,7 +198,8 @@ function apply(id: string, url: string, autoplay: boolean, startAt: number) {
     audio.addEventListener('loadedmetadata', () => setTime(startAt), { once: true })
   }
   usePlayer.setState({ position: startAt, duration: useLibrary.getState().tracks[id]?.duration ?? 0 })
-  if (autoplay) audio.play().catch((e) => console.warn('play() rejected', e))
+  plog('load', `${useLibrary.getState().tracks[id]?.title ?? id} autoplay=${autoplay}`)
+  if (autoplay) tryPlay('load')
   void updateMediaSession(id)
   void prepareNext()
 }
@@ -222,15 +251,11 @@ export const usePlayer = create<PlayerState>()((set, get) => {
     },
 
     togglePlay() {
-      const { queue, index, position } = get()
-      if (!queue.length) return
-      unlock()
-      if (loadedId !== queue[index]) {
-        void load(queue[index], true, position)
-        return
+      if (audio.paused || loadedId !== get().queue[get().index]) resume('app button')
+      else {
+        plog('pause()', 'app button')
+        audio.pause()
       }
-      if (audio.paused) audio.play().catch(() => {})
-      else audio.pause()
     },
 
     next(auto = false) {
@@ -431,6 +456,7 @@ const isCurrentSource = () => !!loadedId && audio.src === currentUrl
 
 /** A track reached its end. With loop on, the element has already jumped back to 0:00 and keeps playing. */
 function onTrackEnd() {
+  plog('track end', st())
   lastTime = 0
   finishListen('finished')
   if (usePlayer.getState().repeat === 'one') {
@@ -502,11 +528,16 @@ function registerMediaHandlers() {
       /* unsupported action */
     }
   }
-  set('play', () => usePlayer.getState().togglePlay())
-  set('pause', () => audio.pause())
-  set('nexttrack', () => usePlayer.getState().next())
-  set('previoustrack', () => usePlayer.getState().prev())
-  set('seekto', (d) => d.seekTime != null && usePlayer.getState().seek(d.seekTime))
+  const logged = (a: string, fn: (d: MediaSessionActionDetails) => void) => (d: MediaSessionActionDetails) => {
+    plog(`lock screen: ${a}`, st())
+    fn(d)
+  }
+  // 'play' must always play: toggling could pause if iOS and the element disagree about the state.
+  set('play', logged('play', () => resume('lock screen')))
+  set('pause', logged('pause', () => audio.pause()))
+  set('nexttrack', logged('next', () => usePlayer.getState().next()))
+  set('previoustrack', logged('previous', () => usePlayer.getState().prev()))
+  set('seekto', logged('seekto', (d) => d.seekTime != null && usePlayer.getState().seek(d.seekTime)))
   // Any seek handler makes iOS show ±10s instead of prev/next, so clear them explicitly.
   set('seekbackward', null)
   set('seekforward', null)
@@ -515,6 +546,38 @@ function registerMediaHandlers() {
 registerMediaHandlers()
 audio.addEventListener('playing', () => {
   if (isCurrentSource()) registerMediaHandlers()
+})
+
+/** Tell iOS the real state explicitly, so the lock-screen button sends play when paused and pause when playing. */
+function setPlaybackState(s: MediaSessionPlaybackState) {
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = s
+}
+audio.addEventListener('play', () => setPlaybackState('playing'))
+audio.addEventListener('pause', () => setPlaybackState('paused'))
+
+// ---------- playback log ----------
+
+for (const e of ['play', 'playing', 'pause', 'waiting', 'stalled', 'ended', 'emptied', 'abort'] as const) {
+  audio.addEventListener(e, () => {
+    if (isCurrentSource()) plog(`audio ${e}`, st())
+  })
+}
+audio.addEventListener('error', () => plog('audio error', `code=${audio.error?.code} ${audio.error?.message ?? ''} ${st()}`))
+document.addEventListener('visibilitychange', () => plog(`page ${document.visibilityState}`, st()))
+window.addEventListener('pagehide', () => plog('pagehide', st()))
+window.addEventListener('pageshow', (e) => plog('pageshow', `persisted=${e.persisted} ${st()}`))
+
+// iOS can report 'playing' while the time stays stuck; check that it really moves.
+let progressTimer: ReturnType<typeof setTimeout> | undefined
+audio.addEventListener('playing', () => {
+  if (!isCurrentSource()) return
+  const from = audio.currentTime
+  clearTimeout(progressTimer)
+  progressTimer = setTimeout(() => {
+    if (audio.paused) return
+    const moved = audio.currentTime - from
+    plog(moved > 0.5 ? 'progress ok' : 'STUCK: playing but time not moving', `moved=${moved.toFixed(1)}s ${st()}`)
+  }, 2500)
 })
 
 export const currentTrackId = (s: PlayerState) => s.queue[s.index] as string | undefined
