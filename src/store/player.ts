@@ -277,8 +277,8 @@ function apply(id: string, url: string, autoplay: boolean, startAt: number) {
   if (currentUrl) URL.revokeObjectURL(currentUrl)
   currentUrl = url
   loadedId = id
-  // Pause before switching: pausing keeps the audio session open, a natural end closes it.
-  if (!audio.paused) audio.pause()
+  // Switch without pausing first: on iOS 26 a pause in the background stops the app from
+  // loading or playing anything else until it's reopened, which broke lock-screen Next.
   audio.loop = true
   lastTime = 0
   audio.src = url
